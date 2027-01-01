@@ -756,7 +756,8 @@ WHEN MATCHED [AND condition] THEN { UPDATE SET column = value, ... | DELETE | DO
 WHEN NOT MATCHED [BY TARGET] [AND condition]
     THEN { INSERT [(columns)] VALUES (...) | INSERT DEFAULT VALUES | DO NOTHING }
 WHEN NOT MATCHED BY SOURCE [AND condition]
-    THEN { UPDATE SET column = value, ... | DELETE | DO NOTHING };
+    THEN { UPDATE SET column = value, ... | DELETE | DO NOTHING }
+[RETURNING columns];
 ```
 
 - For each row, the first clause counts whose condition is true.
@@ -766,12 +767,21 @@ WHEN NOT MATCHED BY SOURCE [AND condition]
   target.
 - The rows find each other as in a join: with an `=` in ON each table is read once, and a source of few rows
   finds its partners through an index of the target. `NOT MATCHED BY SOURCE` reads the whole target.
+- `RETURNING` gives each row that was inserted, updated or deleted, in the last case as it was. It can read the
+  columns of both tables, and `merge_action()` is `INSERT`, `UPDATE` or `DELETE`. `*` has the columns of the source
+  first, then those of the target. PostgreSQL has this since version 17.
 
 **Example:**
 ```sql
 MERGE INTO stock USING delivery ON stock.product = delivery.product
 WHEN MATCHED THEN UPDATE SET pieces = stock.pieces + delivery.pieces
 WHEN NOT MATCHED THEN INSERT VALUES (delivery.product, delivery.pieces);
+
+-- With RETURNING
+MERGE INTO stock USING delivery ON stock.product = delivery.product
+WHEN MATCHED THEN UPDATE SET pieces = stock.pieces + delivery.pieces
+WHEN NOT MATCHED THEN INSERT VALUES (delivery.product, delivery.pieces)
+RETURNING merge_action(), stock.*;
 ```
 
 ---
@@ -1347,8 +1357,8 @@ With either of the two, the last SELECT has no DISTINCT, GROUP BY or window func
 
 #### Changes in and behind WITH
 
-INSERT, UPDATE, DELETE and MERGE can follow WITH and read its queries. A query of WITH can be an INSERT,
-an UPDATE or a DELETE too. The rest of the statement reads what its RETURNING gives.
+INSERT, UPDATE, DELETE and MERGE can follow WITH and read its queries. A query of WITH can be one of them too. The rest
+of the statement reads what its RETURNING gives.
 
 **Examples:**
 ```sql
@@ -1373,7 +1383,7 @@ INSERT INTO posts (user_id, title) SELECT id, 'Hello' FROM new_user RETURNING id
 - The number of rows that the statement reports is the one of the part behind WITH.
 - Without RETURNING, a query of WITH has no rows, and reading it is an error.
 - Such a WITH stands at the start of a statement or of the query of CREATE TABLE AS: not in a subquery, a
-  view, the query of INSERT or COPY. MERGE cannot stand in WITH, and a change cannot read itself.
+  view, the query of INSERT or COPY. A change cannot read itself.
 
 ### Set Operations
 

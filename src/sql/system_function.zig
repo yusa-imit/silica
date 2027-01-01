@@ -35,6 +35,7 @@ const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const input_check = @import("input_check.zig");
 const log_place = @import("log_place.zig");
+const merge_returning = @import("merge_returning.zig");
 const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
@@ -311,6 +312,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_advisory_unlock_shared", advisory(.{ .give_back = .shared }) },
     .{ "pg_advisory_xact_lock", advisory(.{ .take = .{ .exclusive, .transaction } }) },
     .{ "pg_advisory_xact_lock_shared", advisory(.{ .take = .{ .shared, .transaction } }) },
+    .{ "merge_action", stable(merge_returning.action, &.{}, 0, plain_text) },
     .{ "pg_backend_pid", call(.session_number, &.{}, 0, integer) },
     .{ "pg_cancel_backend", call(.{ .ask = .stop }, &.{integer}, 1, boolean) },
     .{ "pg_char_to_encoding", call(.encoding_number, &.{own_name}, 1, integer) },

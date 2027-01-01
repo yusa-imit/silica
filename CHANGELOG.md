@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pg_stat_archiver` how many transactions there were, how often the cache had a page, and how far the archive is. The
   columns were NULL. Tools that watch PostgreSQL find the other views that they ask for too. See
   [What Is Used](docs/OPERATIONS_GUIDE.md#4-what-is-used).
+- **`MERGE ... RETURNING`**, with `merge_action()` for what has become of each row, and MERGE as a query of WITH. They
+  were errors. PostgreSQL has them since version 17. See [MERGE](docs/SQL_REFERENCE.md#merge).
 - `pg_file_settings` has the lines of `silica.conf` and what is wrong with them, `pg_settings.sourcefile` which line a
   setting is from, and `pg_stat_xact_user_tables` what the transaction has done until now. `pg_tablespace_size()`,
   `pg_relation_filepath()`, `pg_relation_filenode()` and `pg_stat_reset_shared()` work too. They were errors.

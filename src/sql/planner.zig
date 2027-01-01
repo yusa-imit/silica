@@ -17,6 +17,7 @@ const ast = @import("ast.zig");
 const catalog_mod = @import("catalog.zig");
 const analyzer_mod = @import("analyzer.zig");
 const hidden_column = @import("hidden_column.zig");
+const merge_returning = @import("merge_returning.zig");
 const select_plan = @import("select_plan.zig");
 const set_function = @import("set_function.zig");
 const using_mod = @import("using.zig");
@@ -1006,6 +1007,14 @@ pub const Planner = struct {
             .insert => |*s| .{ select_plan.targetRef(s.table, s.alias), null },
             .update => |*s| .{ select_plan.targetRef(s.table, s.alias), s.from },
             .delete => |*s| .{ select_plan.targetRef(s.table, s.alias), s.using },
+            // Here, `*` has the columns of the source first.
+            .merge => |*s| .{ s.source.*, .{
+                .first = try self.arena.create(
+                    ast.TableRef,
+                    select_plan.targetRef(s.target, s.target_alias),
+                ),
+                .joins = &.{},
+            } },
             else => unreachable, // SAFETY: no other statement has a RETURNING.
         };
         const select = try alloc.create(ast.SelectStmt);
@@ -1122,9 +1131,14 @@ pub const Planner = struct {
     }
 
     fn planMerge(self: *Planner, stmt: ast.MergeStmt) PlanError!LogicalPlan {
+        const root = try select_plan.planMerged(self, &stmt);
         return .{
-            .root = try select_plan.planMerged(self, &stmt),
+            .root = root,
             .plan_type = .merge,
+            .returning = if (stmt.returning) |items|
+                try merge_returning.outputs(self, root, items)
+            else
+                null,
             .merge = try self.arena.create(ast.MergeStmt, stmt),
         };
     }

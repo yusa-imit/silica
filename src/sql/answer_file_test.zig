@@ -464,6 +464,10 @@ test "MERGE" {
     try expectAnswers("merge");
 }
 
+test "RETURNING of a MERGE" {
+    try expectAnswers("merge_returning");
+}
+
 test "EXPLAIN of plans that are those of PostgreSQL" {
     try expectAnswers("explain");
 }

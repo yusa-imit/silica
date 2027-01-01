@@ -6,12 +6,15 @@ const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 
 const ast = @import("ast.zig");
+const Change = @import("change.zig").Change;
 const changed_rows = @import("changed_rows.zig");
 const TargetRows = changed_rows.TargetRows;
 const engine = @import("engine.zig");
 const executor = @import("executor.zig");
 const explain = @import("explain.zig");
 const explain_plan = @import("explain_plan.zig");
+const Origin = @import("hidden_column.zig").Origin;
+const merge_returning = @import("merge_returning.zig");
 const planner = @import("planner.zig");
 const policy = @import("policy.zig");
 const RowWriter = @import("row_writer.zig").RowWriter;
@@ -75,6 +78,19 @@ pub const Merge = struct {
     own_taken: changed_rows.Taken = .empty,
     /// The rows of the target that have a partner in the source, if a clause is for the others.
     matched: ?changed_rows.Taken = null,
+    /// Null without RETURNING.
+    shown: ?Shown = null,
+
+    /// What RETURNING reads for the row that was written last: the columns of the join, and what
+    /// has become of the row.
+    const Shown = struct {
+        /// Computes RETURNING.
+        owner: *Change,
+        columns: []const []const u8,
+        values: []Value,
+        /// The columns of the target are before it, and those of the source behind it.
+        key_place: usize,
+    };
 
     pub fn init(
         self: *Merge,
@@ -84,8 +100,10 @@ pub const Merge = struct {
         target: *const WriteTarget,
     ) EngineError!void {
         const name = target.table.name;
-        const inserts =
-            try policy.forWrite(db, arena, name, .{ .kind = .insert, .reads_rows = false });
+        const inserts = try policy.forWrite(db, arena, name, .{
+            .kind = .insert,
+            .reads_rows = stmt.returning != null,
+        });
         const deletes =
             try policy.forWrite(db, arena, name, .{ .kind = .delete, .reads_rows = false });
         self.* = .{
@@ -108,6 +126,8 @@ pub const Merge = struct {
         ops: *const engine.OperatorChain,
         taken: ?*changed_rows.Taken,
         writer: *RowWriter,
+        /// Gets the rows for its RETURNING. Null if it has none.
+        returned: ?*Change,
     ) EngineError!void {
         self.taken = taken orelse &self.own_taken;
         self.writer = writer;
@@ -121,6 +141,7 @@ pub const Merge = struct {
         var join: changed_rows.Join =
             try .open(self.db, .{ .plan = plan, .is_joined = true, .ops = ops });
         defer join.close();
+        if (returned) |own| self.shown = try self.shownBy(own, &join);
         var rest: ?explain.Watch = null;
         if (self.db.explanation) |explanation| {
             if (self.matched != null) {
@@ -132,6 +153,52 @@ pub const Merge = struct {
         if (self.matched != null) try self.visitRest(ops.outer_row, if (rest) |*own| own else null);
         try writer.finish();
         try writer.finishInserts(&self.insert_target, null);
+    }
+
+    fn shownBy(self: *Merge, returned: *Change, join: *changed_rows.Join) EngineError!Shown {
+        const gpa = self.arena.allocator();
+        const names = try join.rows.columns(gpa);
+        const columns = try gpa.alloc([]const u8, names.len + 1);
+        // The operators keep the names, and they can be gone before the last row is written.
+        for (columns[0..names.len], names) |*to, from| to.* = try gpa.dupe(u8, from);
+        columns[names.len] = merge_returning.action_column;
+        return .{
+            .owner = returned,
+            .columns = columns,
+            .values = try gpa.alloc(Value, columns.len),
+            .key_place = changed_rows.Join.findKey(names),
+        };
+    }
+
+    /// Gives RETURNING a row that was written. `target` is the table or the partition that has it.
+    fn giveBack(
+        self: *Merge,
+        action: []const u8,
+        target: *const WriteTarget,
+        written: []const Value,
+        origin: *const Origin,
+        /// The row of the join. Null for a row of the target without a partner.
+        joined: ?*const Row,
+    ) EngineError!void {
+        const shown = if (self.shown) |*own| own else return;
+        const values = shown.values;
+        const place = shown.key_place;
+        @memcpy(values[0..written.len], written);
+        if (target.hidden_table) |table| {
+            @memcpy(values[written.len..place], &origin.values(table));
+        } else assert(written.len == place);
+        values[place] = .null_value;
+        const last = values.len - 1;
+        if (joined) |row| {
+            @memcpy(values[place + 1 .. last], row.values[place + 1 ..]);
+        } else @memset(values[place + 1 .. last], .null_value);
+        values[last] = .{ .text = action };
+        try shown.owner.returnRow(&.{
+            .columns = shown.columns,
+            .values = values,
+            .allocator = Allocator.failing,
+            .outer = self.target.scope,
+        });
     }
 
     /// Finds the columns that the clauses write. This does not need a row, so a wrong name is an
@@ -193,7 +260,7 @@ pub const Merge = struct {
         while (try join.nextRow()) |row| {
             const place = join.key_place.?;
             if (row.values[place] == .null_value) {
-                try self.visitSource(&partOf(row, place + 1, row.values.len));
+                try self.visitSource(&partOf(row, place + 1, row.values.len), row);
                 continue;
             }
             const key = row.values[place].blob;
@@ -202,7 +269,7 @@ pub const Merge = struct {
             }
             const entry = try rows.find(key) orelse continue;
             const action = try self.actionFor(entry.scratch, .matched, row);
-            try self.change(&entry, action, row);
+            try self.change(&entry, action, row, row);
         }
     }
 
@@ -216,8 +283,9 @@ pub const Merge = struct {
         };
     }
 
-    /// Decides what happens to a row of the source without a partner.
-    fn visitSource(self: *Merge, row: *const Row) EngineError!void {
+    /// Decides what happens to a row of the source without a partner. `joined` is the row of the
+    /// join that has it.
+    fn visitSource(self: *Merge, row: *const Row, joined: *const Row) EngineError!void {
         const gpa = self.arena.allocator();
         switch (try self.actionFor(gpa, .not_matched, row)) {
             .nothing => {},
@@ -226,7 +294,14 @@ pub const Merge = struct {
                 target.overriding = insert.overriding;
                 const values =
                     try self.db.evalInsertRow(gpa, target, insert.columns, insert.values, row);
-                _ = try self.writer.insert(target, values, null);
+                const written = try self.writer.insert(target, values, null) orelse return;
+                const shown = self.shown orelse return;
+                const origin: Origin = .{
+                    .key = written.key,
+                    .header = try self.db.newRowHeader(),
+                };
+                const own_target = try shown.owner.targetOf(&written);
+                try self.giveBack("INSERT", own_target, written.new.?, &origin, joined);
             },
             .update, .delete => unreachable, // The parser refuses them here.
         }
@@ -257,7 +332,7 @@ pub const Merge = struct {
             }
             row.outer = outer;
             const action = try self.actionFor(scratch, .not_matched_source, &row);
-            try self.change(&entry, action, &row);
+            try self.change(&entry, action, &row, null);
         }
     }
 
@@ -282,6 +357,8 @@ pub const Merge = struct {
         entry: *const TargetRows.Entry,
         action: Action,
         row: *const Row,
+        /// The row of the join, unless the row has no partner.
+        joined: ?*const Row,
     ) EngineError!void {
         const scratch = entry.scratch;
         const stored = &entry.stored;
@@ -293,11 +370,13 @@ pub const Merge = struct {
             .delete => {
                 const policies = self.delete_policies;
                 try self.db.checkPolicies(scratch, target, policies, stored.values);
-                _ = try writer.delete(stored.*);
+                const values = try writer.delete(stored.*) orelse return;
+                try self.giveBack("DELETE", target, values, &stored.origin(), joined);
             },
             .update => |update| {
                 const policies = target.conditions;
                 try self.db.checkPolicies(scratch, target, policies, stored.values);
+                if (self.writer.leaves) |leaves| leaves.moved_to = null;
                 const found = try writer.update(
                     stored.*,
                     update.assignments,
@@ -308,6 +387,12 @@ pub const Merge = struct {
                 if (self.readable) |condition| {
                     try self.db.checkPolicies(scratch, target, &.{condition}, values);
                 }
+                if (self.shown == null) return;
+                const header = try self.db.newRowHeader();
+                const origin: Origin = .{ .key = stored.key, .header = header };
+                const moved_to = if (self.writer.leaves) |leaves| leaves.moved_to else null;
+                const written_to = if (moved_to) |leaf| &leaf.target else target;
+                try self.giveBack("UPDATE", written_to, values, &origin, joined);
             },
             .insert => unreachable, // The parser refuses it here.
         }
