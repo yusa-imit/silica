@@ -146,6 +146,7 @@ fn dims(gpa: Allocator, values: []const Value) Error!Value {
 
 fn append(gpa: Allocator, values: []const Value) Error!Value {
     try checkFlat(values[0]);
+    if (values[1] == .array) return error.TypeError;
     return joined(gpa, values[0], .{ .array = values[1..2] });
 }
 
@@ -158,6 +159,7 @@ fn checkFlat(value: Value) Error!void {
 
 fn prepend(gpa: Allocator, values: []const Value) Error!Value {
     try checkFlat(values[1]);
+    if (values[0] == .array) return error.TypeError;
     return joined(gpa, .{ .array = values[0..1] }, values[1]);
 }
 

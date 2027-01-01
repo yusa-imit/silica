@@ -547,6 +547,10 @@ SELECT array_prepend(ARRAY[3], ARRAY[1,2]);
 --> ERROR 42883: function array_prepend(integer[], integer[]) does not exist
 SELECT array_append(ARRAY[[1,2]], ARRAY[3,4]);
 --> ERROR 42883: function array_append(integer[], integer[]) does not exist
+SELECT array_append(ARRAY['a'], ARRAY['b']);
+--> ERROR 42883: function array_append(text[], text[]) does not exist
+SELECT array_prepend(ARRAY[NULL], ARRAY['b']);
+--> ERROR 42883: function array_prepend(text[], text[]) does not exist
 SELECT array_replace(ARRAY[1,2], 2, ARRAY[2]);
 --> ERROR 42883: function array_replace(integer[], integer, integer[]) does not exist
 SELECT array_append('{lg}'::name[], ARRAY[]::int[]);

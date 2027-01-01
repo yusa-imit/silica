@@ -4923,11 +4923,11 @@ const Typing = struct {
                 .element => withoutLimits(elementOf(known)),
                 else => untyped,
             };
+            // There are no arrays of arrays.
+            if (argument == .element and arg_type.column_type == .array) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+            }
             if (isTyped(known) and isTyped(beside)) {
-                // There are no arrays of arrays.
-                if (argument == .element and arg_type.column_type == .array) {
-                    return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
-                }
                 self.giveParameter(arg, beside);
                 const has_names = beside.objectType() != null;
                 if (has_names) if (self.shared) |shared| try shared.addText(arg, beside);
