@@ -115,8 +115,9 @@ pub fn scanTable(
         },
         .lists => |found| {
             node.estimate = all.throughIndex(@floatFromInt(found.count));
+            const place = node.properties.items.len; // VERBOSE has put the columns first.
             try addParts(self, &node, found.condition, "Recheck Cond", list_search.isUsed);
-            const text = node.properties.items[0].value.text;
+            const text = node.properties.items[place].value.text;
             const below = try self.put(0, .{
                 .kind = .bitmap_index_scan,
                 .index = try arena.dupe(u8, found.index),

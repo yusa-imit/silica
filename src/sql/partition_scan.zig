@@ -30,6 +30,7 @@ const partition_bound = @import("partition_bound.zig");
 const partition_hash = @import("partition_hash.zig");
 const PlanNode = @import("planner.zig").PlanNode;
 const policy = @import("policy.zig");
+const rewrite = @import("rewrite.zig");
 const sort_key = @import("sort_key.zig");
 const table_index = @import("table_index.zig");
 const Span = table_index.Span;
@@ -316,6 +317,13 @@ const HintUse = struct {
     }
 };
 
+pub const Ordered = struct {
+    rows: RowIterator,
+    /// How many of the first items the rows have the order of. The others can be about the tables
+    /// that they are joined with.
+    item_count: usize,
+};
+
 /// The rows of a partitioned table in the order of `items`, if the partitions have indexes for it.
 /// As `Database.buildOrderedRows`.
 pub fn openOrdered(
@@ -326,40 +334,60 @@ pub fn openOrdered(
     row_goal: u64,
     wanted: index_search.Wanted,
     ops: *OperatorChain,
-) EngineError!?RowIterator {
-    const op: *MergeOp = try .create(db, scan, items);
+) EngineError!?Ordered {
+    const op: *MergeOp = try .create(db, scan);
     ops.merge = op;
     errdefer op.close();
     const arena = &op.arena;
     const asked: Asked = .{ .scan = scan, .predicate = predicate, .ops = ops };
-    if (!try hasOrder(db, &asked, items, wanted)) return null;
+    const own_items = items[0 .. try orderedCount(db, &asked, items, wanted) orelse return null];
+    op.items = own_items;
     const choice = try asked.choice(db, arena);
     for (choice.leaves, 1..) |leaf, i| {
         const number: u32 = if (choice.leaves.len == 1) 0 else @intCast(i);
         const node = try nodeOf(arena, leafScan(scan, leaf.name, number), predicate);
         const below = try db.childChain(ops);
-        const rows = try openSorted(db, arena, node, items, row_goal, wanted, below);
+        const rows = try openSorted(db, arena, node, own_items, row_goal, wanted, below);
         errdefer rows.close();
         if (leaf.is_read) try op.inputs.append(arena.allocator(), rows) else rows.close();
     }
-    const explanation = db.explanation orelse return op.iterator();
     const count = choice.leaves.len;
-    return try explain_plan.describeMerge(explanation, op.iterator(), count, items);
+    const rows = if (db.explanation) |explanation|
+        try explain_plan.describeMerge(explanation, op.iterator(), count, own_items)
+    else
+        op.iterator();
+    return .{ .rows = rows, .item_count = own_items.len };
 }
 
-fn hasOrder(
+/// How many of the first items read nothing but the table, or null if no index has their order.
+fn orderedCount(
     db: *Database,
     asked: *const Asked,
     items: []const ast.OrderByItem,
     wanted: index_search.Wanted,
-) EngineError!bool {
+) EngineError!?usize {
     var arena: ast.AstArena = .init(db.allocator);
     defer arena.deinit();
     const table = try db.openTable(asked.scan.table);
     defer table.deinit(db.allocator);
     const condition = try asked.read(db, &arena, &table, .search);
-    return index_search.hasOrder(&condition, items, wanted);
+    const count = for (items, 0..) |*item, i| {
+        if (rewrite.any(ReadsOther{ .condition = &condition }, *const Expr, item.expr)) break i;
+    } else items.len;
+    return if (try index_search.hasOrder(&condition, items[0..count], wanted)) count else null;
 }
+
+/// Finds a column that is not one of the table.
+const ReadsOther = struct {
+    condition: *const Condition,
+
+    pub const enters_queries = true;
+
+    pub fn holds(self: ReadsOther, expr: *const Expr) ?bool {
+        if (expr.* != .column_ref) return null;
+        return self.condition.placeOf(expr) == null;
+    }
+};
 
 /// The rows of one partition in the order of `items`.
 fn openSorted(
@@ -472,7 +500,7 @@ pub const MergeOp = struct {
     /// Has the plan of the inputs.
     arena: ast.AstArena,
     names: []const []const u8,
-    items: []const ast.OrderByItem,
+    items: []const ast.OrderByItem = &.{},
     inputs: std.ArrayList(RowIterator) = .empty,
     /// The next row of each input that has one, the first one last.
     heads: std.ArrayList(Head) = .empty,
@@ -483,10 +511,9 @@ pub const MergeOp = struct {
     fn create(
         db: *Database,
         scan: PlanNode.Scan,
-        items: []const ast.OrderByItem,
     ) EngineError!*MergeOp {
         const op = try db.allocator.create(MergeOp);
-        op.* = .{ .db = db, .arena = .init(db.allocator), .names = &.{}, .items = items };
+        op.* = .{ .db = db, .arena = .init(db.allocator), .names = &.{} };
         errdefer op.destroy(db.allocator);
         op.names = try namesOf(db, op.arena.allocator(), scan);
         return op;

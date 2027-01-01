@@ -139,6 +139,44 @@ test "a prepared statement follows the partitions" {
     try session.expect("SELECT id FROM m4", "11");
 }
 
+test "a query around a query has the first rows of its partitions" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE m (n INTEGER PRIMARY KEY, s TEXT) PARTITION BY RANGE (n)",
+        "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (10) TO (20)",
+        "CREATE VIEW v AS SELECT s, n + 0 AS other, n FROM m WHERE s <> 'x'",
+        "INSERT INTO m SELECT i, 's' || i FROM generate_series(1, 15) i",
+    });
+    defer session.deinit();
+    try session.expect("SELECT min(q.n), max(q.n) FROM (SELECT * FROM m) q", "1|15");
+    try session.expect("SELECT n, s FROM v ORDER BY n DESC LIMIT 2", "15|s15;14|s14");
+    try session.expect(
+        "SELECT t.n, (WITH w AS (SELECT * FROM m WHERE t.n > 1) SELECT min(w.n) FROM w) " ++
+            "FROM m t WHERE t.n < 3 ORDER BY 1",
+        "1|NULL;2|1",
+    );
+}
+
+test "the first rows of a join can have an order by both tables" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE m (n INTEGER PRIMARY KEY, k INTEGER) PARTITION BY RANGE (n)",
+        "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE o (k INTEGER, s TEXT)",
+        "INSERT INTO m SELECT i, i % 3 FROM generate_series(1, 15) i",
+        "INSERT INTO o VALUES (0, 'b'), (0, 'a'), (1, 'c')",
+    });
+    defer session.deinit();
+    const from = "FROM m LEFT JOIN o ON m.k = o.k ORDER BY ";
+    try session.expect("SELECT n, s " ++ from ++ "n, o.s LIMIT 4", "1|c;2|NULL;3|a;3|b");
+    try session.expect("SELECT n, s " ++ from ++ "n DESC, s DESC LIMIT 3", "15|b;15|a;14|NULL");
+    try session.expect("SELECT n, s " ++ from ++ "s, n LIMIT 3", "3|a;6|a;9|a");
+    try session.expect(
+        "SELECT s, (SELECT n FROM m ORDER BY n > o.k, n LIMIT 1) FROM o ORDER BY 1",
+        "a|1;b|1;c|1",
+    );
+}
+
 test "labels of an enum keep their partitions" {
     var session: Session = try .init(&.{
         "CREATE TYPE size AS ENUM ('a', 'z')",
