@@ -13,6 +13,7 @@ const Database = @import("engine.zig").Database;
 const EvalError = @import("executor.zig").EvalError;
 const extended = @import("extended.zig");
 const extension = @import("extension.zig");
+const schema = @import("schema.zig");
 const system_function = @import("system_function.zig");
 const fixed = system_function.fixed;
 const Function = system_function.Function;
@@ -184,6 +185,15 @@ pub fn distanceOf(sign: []const u8, kind: extended.Kind) []const u8 {
     return for (&signs) |*own| {
         if (std.mem.eql(u8, own[0], sign)) break if (kind == .vector) own[1] else own[2];
     } else unreachable; // SAFETY: the caller has it from the list.
+}
+
+/// The sign of an operator whose function `typing.zig` has found, or null. The function can be in
+/// any schema.
+pub fn signOfDistance(function: []const u8) ?[]const u8 {
+    const bare = schema.ownName(function);
+    return for (&signs) |*own| {
+        if (std.mem.eql(u8, own[1], bare) or std.mem.eql(u8, own[2], bare)) break own[0];
+    } else null;
 }
 
 /// Whether one of two values is a vector, and none is NULL.

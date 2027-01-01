@@ -20,6 +20,7 @@ const select_plan = @import("select_plan.zig");
 const system_types = @import("system_types.zig");
 const tokenizer = @import("tokenizer.zig");
 const trigram_function = @import("trigram_function.zig");
+const vector_function = @import("vector_function.zig");
 
 pub const Error = Writer.Error;
 
@@ -493,5 +494,5 @@ fn signOf(name: []const u8, argument_count: usize) ?[]const u8 {
     if (std.mem.eql(u8, name, "regexp_like")) return if (argument_count == 2) "~" else "~*";
     if (argument_count != 2) return null;
     for (signs) |pair| if (std.mem.eql(u8, pair[0], name)) return pair[1];
-    return trigram_function.signOf(name);
+    return trigram_function.signOf(name) orelse vector_function.signOfDistance(name);
 }

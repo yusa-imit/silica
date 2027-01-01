@@ -4064,12 +4064,42 @@ back. NaN and Infinity are errors.
 there are, `vector_norm(a)` or `l2_norm(a)` the length, `l2_normalize(a)` the same direction with the length 1, and
 `subvector(a, start, count)` a part. `sum` and `avg` are there too.
 
-**Indexes.** `CREATE INDEX ... USING hnsw (embedding vector_cosine_ops)` and `USING ivfflat` are taken, and dumps have
-them, but Silica does not make such indexes yet. It reads all rows and gives the exact answer, where those of pgvector
-miss some. A notice says so. Their options in `WITH (...)` are read and forgotten. That takes about 35 ms for 100,000
-vectors with 128 numbers, so it is fine for thousands of rows, or behind a condition that has an index of its own:
-`WHERE user_id = 5 ORDER BY embedding <=> $1 LIMIT 10`. The settings `hnsw.ef_search` and the like can be set, and
-change nothing.
+**Indexes.** Without an index, Silica reads all rows and gives the exact answer, in about 35 ms for 100,000 vectors with
+128 numbers and 200 ms for 50,000 with 384. That is fine for thousands of rows, or behind a condition that has an index
+of its own: `WHERE user_id = 5 ORDER BY embedding <=> $1 LIMIT 10`. For more rows there is HNSW:
+
+```sql
+CREATE INDEX ON documents USING hnsw (embedding vector_cosine_ops);
+SELECT title FROM documents ORDER BY embedding <=> '[1,2,3]' LIMIT 2;
+```
+
+| Operator class | For |
+|----------------|-----|
+| `vector_cosine_ops`, `halfvec_cosine_ops` | `<=>`, the one for most embeddings |
+| `vector_l2_ops`, `halfvec_l2_ops` | `<->` |
+| `vector_ip_ops`, `halfvec_ip_ops` | `<#>` |
+| `vector_l1_ops`, `halfvec_l1_ops` | `<+>` |
+
+- The index finds the nearest rows in about a millisecond, but **it can miss one**, the more so if the vectors have
+  nothing in common: for 50,000 that were like embeddings, it found all of the ten nearest ones, and for as many random
+  ones 6 of 10. `SET hnsw.ef_search = 200`, which is 40, makes it look further, and the answers better and slower. The
+  distances themselves are exact.
+- A query uses it if it has `ORDER BY column <=> value LIMIT n`, with the operator of the class, and if this is less
+  work than to read all rows. [EXPLAIN](#explain) shows it. `ORDER BY cosine_distance(embedding, $1)` is the way to
+  the exact answer.
+- A condition beside it is no problem: `WHERE lang = 'ko' ORDER BY ... LIMIT 10` gives 10 rows if there are so many.
+  The index looks further until it has them, and if that is as much work as to read the table, Silica does that. In
+  pgvector this needs `hnsw.iterative_scan`, which changes nothing here. `hnsw.max_scan_tuples` is how far the index
+  looks.
+- `WITH (m = 16, ef_construction = 64)` are the usual options: to how many others each vector leads, and how well
+  these are chosen. More of both make an index that misses less, and takes longer to make and to change.
+- The entries have one byte for each number, so an index is a fourth as large as the vectors. Making one for 50,000
+  vectors with 384 numbers takes 7 seconds, as long as it fits into [`maintenance_work_mem`](CONFIGURATION.md#settings-with-an-effect).
+  If it does not, a notice says so and it takes many times as long. An INSERT of one row takes one or two milliseconds
+  more.
+- It takes one column of up to 2000 numbers, or 4000 of a HALFVEC: `((embedding::halfvec(3072)) halfvec_cosine_ops)`
+  is for more. An index on a partitioned table is only a name, and so is every `USING ivfflat`. Silica reads all rows
+  there, and a notice says so.
 
 The type `sparsevec`, `binary_quantize` and the distances of [bits](#bit-strings) are missing.
 

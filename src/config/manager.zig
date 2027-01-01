@@ -224,6 +224,13 @@ pub const ConfigManager = struct {
         return std.fmt.parseFloat(f64, setting.value()) catch unreachable;
     }
 
+    pub fn integer(self: *const ConfigManager, name: []const u8) i64 {
+        const setting = self.find(name).?;
+        assert(setting.definition.kind == .integer);
+        // SAFETY: `canonical` has written the value.
+        return std.fmt.parseInt(i64, setting.value(), 10) catch unreachable;
+    }
+
     pub fn kilobytes(self: *const ConfigManager, name: []const u8) i64 {
         const setting = self.find(name).?;
         assert(setting.definition.kind == .kilobytes);

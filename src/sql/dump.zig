@@ -21,6 +21,7 @@ const table_record = @import("table_record.zig");
 const text_style = @import("text_style.zig");
 const overload = @import("overload.zig");
 const own_cast = @import("own_cast.zig");
+const graph_entries = @import("graph_entries.zig");
 const own_function = @import("own_function.zig");
 const partition_dump = @import("partition_dump.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -635,9 +636,15 @@ pub const Dump = struct {
             try self.out.writeAll(" ");
             try self.writeIndexParts(table, &index, null);
             if (index.are_nulls_equal) try self.out.writeAll(" NULLS NOT DISTINCT");
+            try self.writeGraphOptions(&index);
             try self.writeExpression(" WHERE ", index.condition, "");
             try self.out.writeAll(";\n");
         };
+    }
+
+    fn writeGraphOptions(self: *Dump, index: *const catalog.IndexInfo) !void {
+        if (index.entries() != .graph or index.isIdle()) return;
+        try graph_entries.writeOptions(self.out, try graph_entries.optionsOf(self.db.pages, index));
     }
 
     /// `signs` are the operators of an EXCLUDE.

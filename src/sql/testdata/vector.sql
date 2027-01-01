@@ -182,7 +182,6 @@ CREATE UNIQUE INDEX items_v_h ON items (v, h);
 INSERT INTO items (v, h) VALUES ('[2,3,4]', '[1,2]');
 --> ERROR 23505: duplicate key value violates unique constraint "items_v_h"
 CREATE INDEX items_hnsw ON items USING hnsw (v vector_l2_ops) WITH (m = 16, ef_construction = 64);
---> NOTICE: index "items_hnsw" is only a name: silica has no hnsw indexes, and reads every row
 CREATE INDEX ON items USING hnsw (v);
 --> ERROR 42704: data type vector has no default operator class for access method "hnsw"
 CREATE INDEX ON items USING hnsw (v vector_l2_ops, h halfvec_l2_ops);
@@ -200,16 +199,16 @@ CREATE INDEX ON items USING hnsw (v vector_l2_ops) WITH (lists = 1);
 CREATE INDEX items_ivfflat ON items USING ivfflat (v) WITH (lists = 100);
 --> NOTICE: index "items_ivfflat" is only a name: silica has no ivfflat indexes, and reads every row
 CREATE INDEX items_half ON items USING hnsw ((any_length::halfvec(3)) halfvec_cosine_ops);
---> NOTICE: index "items_half" is only a name: silica has no hnsw indexes, and reads every row
+--> ERROR 22000: expected 3 dimensions, not 1
+CREATE INDEX items_half ON items USING hnsw ((any_length::halfvec(3)) halfvec_cosine_ops) WHERE vector_dims(any_length) = 3;
 CREATE TABLE wide (id int, a vector(2001), b halfvec(4000), c halfvec(4001));
 CREATE INDEX ON wide USING hnsw (a vector_l2_ops);
 --> ERROR 54000: column cannot have more than 2000 dimensions for hnsw index
 CREATE INDEX ON wide USING hnsw (b halfvec_l2_ops);
---> NOTICE: index "wide_b_idx" is only a name: silica has no hnsw indexes, and reads every row
 CREATE INDEX ON wide USING ivfflat (c halfvec_l2_ops);
 --> ERROR 54000: column cannot have more than 4000 dimensions for ivfflat index
 SELECT indexdef FROM pg_indexes WHERE tablename = 'items' ORDER BY 1;
---> CREATE INDEX items_half ON public.items USING hnsw (((any_length::halfvec(3))) halfvec_cosine_ops)
+--> CREATE INDEX items_half ON public.items USING hnsw (((any_length::halfvec(3))) halfvec_cosine_ops) WHERE (vector_dims(any_length) = 3)
 --> CREATE INDEX items_hnsw ON public.items USING hnsw (v vector_l2_ops)
 --> CREATE INDEX items_ivfflat ON public.items USING ivfflat (v)
 --> CREATE INDEX items_v_idx ON public.items USING btree (v)
@@ -301,8 +300,7 @@ DROP TYPE vector;
 DROP EXTENSION vector;
 --> ERROR 2BP01: cannot drop extension vector because other objects depend on it
 DROP EXTENSION vector CASCADE;
---> NOTICE: drop cascades to 10 other objects
---> NOTICE: index "items_half" does not exist, skipping
+--> NOTICE: drop cascades to 9 other objects
 SELECT '[1]'::vector;
 --> ERROR 42704: type "vector" does not exist
 CREATE INDEX ON brin_day USING hnsw (id);

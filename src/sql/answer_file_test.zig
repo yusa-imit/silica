@@ -291,8 +291,12 @@ test "how similar texts are, and indexes of trigrams" {
 
 // These answers are from silica itself, because PostgreSQL comes without pgvector. They have been
 // compared with those that the tests of pgvector 0.8.1 expect.
-test "vectors, and indexes that are only names" {
+test "vectors" {
     try expectAnswers("vector");
+}
+
+test "indexes of vectors" {
+    try expectAnswers("vector_index");
 }
 
 test "the operators and functions of hstore" {

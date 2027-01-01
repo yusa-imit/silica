@@ -370,7 +370,7 @@ const Record = struct {
         if (self.version == version_of_partitions) try self.readPartitioning();
         var has_idle = false;
         for (self.indexes.items) |*index| {
-            if (index.index_type.hasEntries()) {
+            if (!index.isIdle()) {
                 if (has_idle) return error.InvalidSchemaData;
             } else has_idle = true;
         }
@@ -380,7 +380,7 @@ const Record = struct {
     fn takeIdleIndexes(self: *Record) Allocator.Error![]const IndexInfo {
         const indexes = &self.indexes;
         const first = for (indexes.items, 0..) |*index, i| {
-            if (!index.index_type.hasEntries()) break i;
+            if (index.isIdle()) break i;
         } else return &.{};
         const idle = try self.gpa.dupe(IndexInfo, indexes.items[first..]);
         indexes.shrinkRetainingCapacity(first);

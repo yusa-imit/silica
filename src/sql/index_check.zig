@@ -9,6 +9,7 @@ const gin_index = @import("../storage/gin_index.zig");
 const index_rule = @import("index_rule.zig");
 const list_entries = @import("list_entries.zig");
 const stored_row = @import("stored_row.zig");
+const graph_entries = @import("graph_entries.zig");
 const range_entries = @import("range_entries.zig");
 const table_index = @import("table_index.zig");
 
@@ -51,10 +52,20 @@ pub fn expectIndexesMatchTable(db: *Database, table_name: []const u8) !u32 {
                 entry_count += @intCast(keys.len);
                 continue;
             }
+            if (index.entries() == .graph) {
+                try std.testing.expect(
+                    try graph_entries.hasRow(db, gpa, index, indexed, entry.key),
+                );
+                entry_count += @intFromBool(indexed[0] != .null_value);
+                continue;
+            }
             entry_count += 1;
             try expectIndexPointsAt(db, &table, index, indexed, entry.key);
         }
-        if (index.entries() != .lists) {
+        if (index.entries() == .graph) {
+            // The index does not have a vector of zeros if it looks at directions.
+            try std.testing.expect(entry_count >= try graph_entries.countRows(db, index));
+        } else if (index.entries() != .lists) {
             try std.testing.expectEqual(entry_count, try countEntries(db, index.root_page_id));
         }
     }

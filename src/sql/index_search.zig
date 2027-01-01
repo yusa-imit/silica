@@ -56,7 +56,7 @@ pub fn find(condition: *const Condition) EngineError!?Search {
         var search = switch (index.entries()) {
             .rows => try searchIn(condition, index),
             .ranges => try searchRanges(condition, index),
-            .lists => null,
+            .lists, .graph => null,
         } orelse continue;
         if (search.finds_one) return search;
         const pages = condition.db.pages;
@@ -328,8 +328,9 @@ pub const Ordered = struct {
     read_count: f64,
 };
 
-/// Whether the rows with a NULL in the first item of ORDER BY are wanted too.
-pub const Wanted = enum { all, values };
+/// Whether the rows with a NULL in the first item of ORDER BY are wanted too. With `nearest`, they
+/// are, and a row can come a bit too late: whoever asks sorts the first ones himself.
+pub const Wanted = enum { all, values, nearest };
 
 /// How much of a table a condition leaves out. Nobody knows it for one that has no index.
 pub const share_unknown = 0.1;

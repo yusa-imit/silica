@@ -327,12 +327,8 @@ pub const Dependents = struct {
         owner: stored_text.Owner,
         name: []const u8,
     ) EngineError!void {
-        for (self.texts.items) |*known| {
-            if (known.* != .materialized_view or owner != .materialized_view) continue;
-            if (std.mem.eql(u8, known.materialized_view, owner.materialized_view)) return;
-        }
+        if (self.hasText(owner)) return;
         const gpa = self.arena.allocator();
-        for (self.texts.items) |known| if (std.meta.eql(known, owner)) return;
         try self.texts.append(gpa, owner);
         const reason = "{s} depends on type {f}";
         if (owner != .function) {
@@ -442,7 +438,7 @@ pub const Dependents = struct {
 
     pub fn addText(self: *Dependents, owner: stored_text.Owner, sign: []const u8) EngineError!void {
         const gpa = self.arena.allocator();
-        for (self.texts.items) |known| if (std.meta.eql(known, owner)) return;
+        if (self.hasText(owner)) return;
         if (owner == .function and hasName(self.functions, owner.function)) return;
         try self.texts.append(gpa, owner);
         const own = if (owner == .function)
@@ -609,6 +605,15 @@ pub const Dependents = struct {
         return for (self.texts.items) |owner| {
             if (owner == .index and std.mem.eql(u8, owner.index.name, name)) break true;
         } else false;
+    }
+
+    fn hasText(self: *const Dependents, owner: stored_text.Owner) bool {
+        return for (self.texts.items) |known| {
+            if (std.meta.eql(known, owner)) break true;
+            if (known != .materialized_view or owner != .materialized_view) continue;
+            if (std.mem.eql(u8, known.materialized_view, owner.materialized_view)) break true;
+            // An index has several texts, its expressions and its condition.
+        } else owner == .index and self.hasIndex(owner.index.name);
     }
 
     /// `kind` and `names` are what the statement names.

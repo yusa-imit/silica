@@ -4144,7 +4144,8 @@ pub const Parser = struct {
         const included = try self.parseIncluded();
         const method = index_type orelse try self.parseIndexMethod();
         const are_nulls_equal = self.matchNullsDistinct();
-        if (self.match(.kw_with)) _ = try storage_option.parseList(self, .ofIndex(method));
+        const graph: ast.GraphOptions =
+            if (self.match(.kw_with)) try storage_option.parseOfIndex(self, method) else .{};
         try storage_option.parseTablespace(self);
         return .{
             .if_not_exists = if_not_exists,
@@ -4157,6 +4158,7 @@ pub const Parser = struct {
             .included_columns = included,
             .are_nulls_equal = are_nulls_equal,
             .index_type = method,
+            .graph = graph,
             .condition = if (self.match(.kw_where)) try self.parseIndexCondition() else null,
         };
     }

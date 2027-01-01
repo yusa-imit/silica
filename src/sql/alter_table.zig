@@ -899,20 +899,19 @@ fn checkIndex(
     index: *const IndexInfo,
     names: []const []const u8,
 ) EngineError!void {
-    const types = if (index.isPlain()) plain: {
+    const types = if (index.isPlain() and index.entries() != .graph) plain: {
         const types = try arena.allocator().alloc(catalog.ColumnType, index.columnCount());
         for (types, 0..) |*column_type, i| {
             column_type.* = table.columns[index.columnAt(i)].column_type;
         }
         break :plain types;
-    } else (try index_rule.define(
-        db,
-        arena,
-        table,
-        &try index_rule.statementOf(db, arena, table, index),
-        index.index_type,
-        .expression,
-    )).types;
+    } else types: {
+        const stmt = try index_rule.statementOf(db, arena, table, index);
+        const method = index.index_type;
+        const definition = try index_rule.define(db, arena, table, &stmt, method, .expression);
+        try index_rule.checkOfExtension(db, &stmt, &definition, method);
+        break :types definition.types;
+    };
     if (knowsTypes(index, types)) return;
     const text = "the index \"{s}\" cannot have values of type {t}, drop it first";
     return db.refuse("42704", names[0], text, .{ index.index_name, types[0] });
@@ -922,6 +921,8 @@ fn knowsTypes(index: *const IndexInfo, types: []const catalog.ColumnType) bool {
     return switch (index.gin_opclass) {
         .none => true,
         .trgm_ops => types[0] == .text,
+        // `checkOfExtension` has looked at it.
+        .vector_ops => true,
         .several_ops => for (types, 0..) |column_type, i| {
             if (index.listClass(i, column_type) == .trgm_ops and column_type != .text) break false;
         } else true,

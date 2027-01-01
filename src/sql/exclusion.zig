@@ -122,7 +122,7 @@ pub fn add(
         try index_rule.methodNamed(db, name)
     else
         .btree;
-    if (method == .gin or !method.hasEntries()) {
+    if (method == .gin or method == .hnsw or !method.hasEntries()) {
         const text = "access method \"{t}\" does not support exclusion constraints";
         return db.refuse("0A000", "", text, .{method});
     }

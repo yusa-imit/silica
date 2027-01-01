@@ -173,12 +173,12 @@ const own = [_]Definition{
         .description = "The same for the operators <% and %>",
     },
 
-    // Of the extension `vector`. All rows are read, so that none of them has an effect.
+    // Of the extension `vector`. A search with an index always goes on until it has enough rows.
     .{
         .name = "hnsw.ef_search",
         .kind = .{ .integer = .{ .min = 1, .max = 1000 } },
         .default = "40",
-        .description = "No effect",
+        .description = "How many near rows an index of vectors looks for at least",
     },
     .{
         .name = "hnsw.iterative_scan",
@@ -190,7 +190,7 @@ const own = [_]Definition{
         .name = "hnsw.max_scan_tuples",
         .kind = .{ .integer = .{ .min = 1, .max = std.math.maxInt(i32) } },
         .default = "20000",
-        .description = "No effect",
+        .description = "How many near rows an index of vectors looks for at most",
     },
     .{
         .name = "hnsw.scan_mem_multiplier",

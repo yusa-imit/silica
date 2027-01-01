@@ -76,8 +76,8 @@ pub const IndexType = enum(u8) {
     /// statements of a program work: silica reads all rows where they would help.
     pub fn hasEntries(self: IndexType) bool {
         return switch (self) {
-            .btree, .hash, .gist, .gin => true,
-            .brin, .hnsw, .ivfflat => false,
+            .btree, .hash, .gist, .gin, .hnsw => true,
+            .brin, .ivfflat => false,
         };
     }
 
@@ -105,6 +105,8 @@ pub const GinOpClass = enum(u8) {
     /// Of an index of more than one column: each has its own, see `IndexInfo.listClass`.
     several_ops = 6,
     hstore_ops = 7,
+    /// Of an HNSW index, see `graph_entries.zig`. What it measures is in the name of its class.
+    vector_ops = 8,
 
     /// The one for the values of a type. With `.none`, a GIN index is a B+Tree.
     pub fn of(column_type: ColumnType) GinOpClass {
@@ -123,6 +125,7 @@ pub const GinOpClass = enum(u8) {
         types: []const Target,
         classes: []const []const u8,
     ) GinOpClass {
+        if (index_type == .hnsw) return .vector_ops;
         if (index_type == .gist) for (types) |*own| {
             if (own.column_type == .range or own.column_type == .multirange) return .range_ops;
             // A POINT, whose entries are the values, which no search asks for.
@@ -584,12 +587,22 @@ pub const IndexInfo = struct {
         lists,
         /// Two for each row, see `range_entries.zig`.
         ranges,
+        /// The vectors that are near each other, see `graph_entries.zig`.
+        graph,
     };
+
+    /// Whether it is only a name: one of a kind without entries, or an HNSW index of a partitioned
+    /// table.
+    pub fn isIdle(self: *const IndexInfo) bool {
+        return !self.index_type.hasEntries() or
+            self.index_type == .hnsw and self.root_page_id == 0;
+    }
 
     pub fn entries(self: *const IndexInfo) Entries {
         return switch (self.gin_opclass) {
             .none => .rows,
             .range_ops => .ranges,
+            .vector_ops => .graph,
             else => .lists,
         };
     }
@@ -742,7 +755,7 @@ pub const TableInfo = struct {
     data_root_page_id: u32 = 0,
     /// Secondary indexes on this table.
     indexes: []const IndexInfo = &.{},
-    /// Those without entries, see `IndexType.hasEntries`. Only who looks for the name of an index
+    /// Those without entries, see `IndexInfo.isIdle`. Only who looks for the name of an index
     /// or shows all of them has to know these.
     idle_indexes: []const IndexInfo = &.{},
     /// The names of the tables with a foreign key to this one. It can be one of them itself.

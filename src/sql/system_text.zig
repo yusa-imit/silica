@@ -14,6 +14,7 @@ const Constraint = catalog.Constraint;
 const Dump = @import("dump.zig").Dump;
 const extended = @import("extended.zig");
 const function_list = @import("function_list.zig");
+const graph_entries = @import("graph_entries.zig");
 const ObjectType = catalog.ObjectType;
 const quotedText = @import("dump.zig").quotedText;
 const path_text = @import("path_text.zig");
@@ -525,10 +526,23 @@ pub fn writeIndex(
     try out.print(" USING {s} (", .{@tagName(info.index_type)});
     try writeParts(out, snapshot, index, null, is_pretty);
     if (info.are_nulls_equal) try out.writeAll(" NULLS NOT DISTINCT");
+    try writeOptions(out, snapshot, info);
     if (info.condition.len == 0) return;
     try out.writeAll(" WHERE ");
     const shown: Shown = .{ .snapshot = snapshot, .sql = info.condition };
     try writeCondition(out, shown, is_pretty);
+}
+
+/// ` WITH (m='8')`
+fn writeOptions(
+    out: *Writer,
+    snapshot: *const Snapshot,
+    info: *const catalog.IndexInfo,
+) Writer.Error!void {
+    if (info.entries() != .graph or info.isIdle()) return;
+    // Who reads the index hears of a page that is broken.
+    const options = graph_entries.optionsOf(snapshot.catalog.pages, info) catch return;
+    try graph_entries.writeOptions(out, options);
 }
 
 /// The columns of an index. `signs` are the operators of an EXCLUDE.
