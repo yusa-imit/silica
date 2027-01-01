@@ -38,6 +38,7 @@ const transition_mod = @import("transition.zig");
 const Transition = transition_mod.Transition;
 const StoredTrigger = stored_trigger.StoredTrigger;
 const Value = @import("executor.zig").Value;
+const Target = @import("cast.zig").Target;
 
 const BTree = btree_mod.BTree;
 const Cursor = btree_mod.Cursor;
@@ -119,17 +120,20 @@ pub const GinOpClass = enum(u8) {
     /// The one of an index of values of this type. `classes` are the names in the catalog.
     pub fn ofIndex(
         index_type: IndexType,
-        column_types: []const ColumnType,
+        types: []const Target,
         classes: []const []const u8,
     ) GinOpClass {
-        if (index_type == .gist) for (column_types) |column_type| {
-            if (column_type == .range or column_type == .multirange) return .range_ops;
+        if (index_type == .gist) for (types) |*own| {
+            if (own.column_type == .range or own.column_type == .multirange) return .range_ops;
+            // A POINT, whose entries are the values, which no search asks for.
+            if (own.column_type == .extended and own.extendedKind() != .hstore) return .none;
         };
-        const first = ofPart(index_type, column_types[0], if (classes.len > 0) classes[0] else "");
-        if (column_types.len == 1) return first;
-        for (column_types, 0..) |column_type, i| {
+        const class_of_first = if (classes.len > 0) classes[0] else "";
+        const first = ofPart(index_type, types[0].column_type, class_of_first);
+        if (types.len == 1) return first;
+        for (types, 0..) |*own, i| {
             const class = if (i < classes.len) classes[i] else "";
-            if (ofPart(index_type, column_type, class) != .none) return .several_ops;
+            if (ofPart(index_type, own.column_type, class) != .none) return .several_ops;
         }
         return .none;
     }

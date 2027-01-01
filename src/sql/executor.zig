@@ -70,6 +70,7 @@ const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
 const mac_address = @import("mac_address.zig");
 const money = @import("money.zig");
+const point = @import("point.zig");
 const network_function = @import("network_function.zig");
 const vector_function = @import("vector_function.zig");
 const numeric_math = @import("numeric.zig");
@@ -1726,6 +1727,7 @@ noinline fn evalOperands(
     if (try applyToBits(gpa, op, left, right)) |value| return value;
     if (try mac_address.apply(gpa, op, left.value, right.value)) |value| return value;
     if (try money.apply(gpa, op, left.value, right.value)) |value| return value;
+    if (try point.apply(gpa, op, left.value, right.value)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         return try hstore_function.apply(gpa, op, left.value, right.value) orelse
             missingOperator(op, left.value, right.value);
@@ -2532,11 +2534,13 @@ noinline fn evalSubscript(
         const found = hstore.Pairs.of(array.extended).valueOf(key) orelse return .null_value;
         return .{ .text = try gpa.dupe(u8, found) };
     }
+    const is_point = array == .extended and extended.Kind.ofValue(array.extended) == .point;
     const refused: EvalError = EvalError.TypeError;
-    if (array != .array) return cast_failure.noSubscripts(refused, array);
+    if (array != .array and !is_point) return cast_failure.noSubscripts(refused, array);
     var buffer: [array_part.dimensions_max]array_part.Place = undefined;
     const places = try evalPlaces(io, gpa, exprs, &buffer, row, catalog) orelse
         return .null_value;
+    if (is_point) return point.part(array.extended, places);
     return array_part.get(gpa, array.array, places);
 }
 

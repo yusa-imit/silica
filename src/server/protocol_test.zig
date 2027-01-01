@@ -2256,6 +2256,24 @@ test "addresses of network cards and amounts of money in the binary format" {
     );
 }
 
+test "points in the binary format" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (p POINT)
+        \\=> C CREATE TABLE ; Z I
+        \\P s~INSERT INTO t VALUES ($1) RETURNING p~
+        \\B ~s~1~#3ff8000000000000c000000000000000~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T p:600:b ; D x3ff8000000000000c000000000000000 ; C INSERT 0 1 ; Z I
+        \\Q SELECT p, p[1] FROM t
+        \\=> T p:600 p:701 ; D (1.5,-2)|-2 ; C SELECT 1 ; Z I
+        \\B ~s~1~#3ff8000000000000~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+    );
+}
+
 test "strings of bits in the binary format" {
     try expectTranscript(
         \\Q CREATE TABLE t (b BIT(4), v BIT VARYING(6))

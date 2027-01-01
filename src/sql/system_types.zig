@@ -96,6 +96,7 @@ pub const Type = struct {
             int2vector => int2,
             oidvector => oid,
             name => code,
+            point => float8,
             else => 0,
         };
     }
@@ -158,6 +159,7 @@ pub const cid = 29;
 pub const oidvector = 30;
 pub const json = 114;
 pub const cidr = 650;
+pub const point = 600;
 pub const macaddr8 = 774;
 pub const money = 790;
 pub const macaddr = 829;
@@ -204,6 +206,7 @@ pub const types = [_]Type{
     .of(float4, "float4", "real", 4, 'N', 1021, 'i'),
     .of(float8, "float8", "double precision", 8, 'N', 1022, 'd'),
     .of(unknown, "unknown", "unknown", -2, 'X', 0, 'c'),
+    .of(point, "point", "point", 16, 'G', 1017, 'd'),
     .of(macaddr8, "macaddr8", "macaddr8", 8, 'U', 775, 'i'),
     .of(money, "money", "money", 8, 'N', 791, 'd'),
     .of(macaddr, "macaddr", "macaddr", 6, 'U', 1040, 'i'),

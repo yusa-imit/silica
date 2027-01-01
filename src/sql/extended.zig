@@ -15,6 +15,7 @@ const reason = @import("reason.zig");
 const hstore = @import("hstore.zig");
 const mac_address = @import("mac_address.zig");
 const money = @import("money.zig");
+const point = @import("point.zig");
 const system_types = @import("system_types.zig");
 const vector = @import("vector.zig");
 const Value = @import("executor.zig").Value;
@@ -31,6 +32,7 @@ pub const Kind = enum(u8) {
     macaddr = 6,
     macaddr8 = 7,
     money = 8,
+    point = 9,
 
     /// That of a modifier. Null if the record is damaged, or if a newer silica has written it.
     pub fn of(precision: u16) ?Kind {
@@ -53,7 +55,7 @@ pub const Kind = enum(u8) {
     pub fn isVector(kind: Kind) bool {
         return switch (kind) {
             .vector, .halfvec => true,
-            .hstore, .bit, .varbit, .macaddr, .macaddr8, .money => false,
+            .hstore, .bit, .varbit, .macaddr, .macaddr8, .money, .point => false,
         };
     }
 
@@ -69,7 +71,7 @@ pub const Kind = enum(u8) {
 
     /// Whether every database has it, and no extension.
     pub fn isOfSystem(kind: Kind) bool {
-        return kind.isBits() or kind.isAddress() or kind == .money;
+        return kind.isBits() or kind.isAddress() or kind == .money or kind == .point;
     }
 
     /// Whether there is a CAST from one to the other.
@@ -116,6 +118,7 @@ pub const Kind = enum(u8) {
             .macaddr => return .{ .type = system_types.macaddr, .array = 1040 },
             .macaddr8 => system_types.macaddr8,
             .money => system_types.money,
+            .point => return .{ .type = system_types.point, .array = 1017 },
             .vector, .halfvec, .hstore => 16_384 + 2 * @as(u32, @backingInt(kind)),
         };
         return .{ .type = first, .array = first + 1 };
@@ -137,7 +140,7 @@ pub const Kind = enum(u8) {
         return switch (kind) {
             .vector, .halfvec => vector.dimensions_max,
             .bit, .varbit => bits.length_max,
-            .hstore, .macaddr, .macaddr8, .money => null,
+            .hstore, .macaddr, .macaddr8, .money, .point => null,
         };
     }
 };
@@ -152,6 +155,7 @@ pub fn isValid(value: []const u8) bool {
         .bit, .varbit => bits.isValid(value),
         .macaddr, .macaddr8 => mac_address.isValid(value),
         .money => money.isValid(value),
+        .point => point.isValid(value),
     };
 }
 
@@ -189,6 +193,7 @@ pub fn convert(
         },
         .macaddr, .macaddr8 => return mac_address.ofValue(gpa, value, kind),
         .money => return money.ofValue(gpa, value),
+        .point => return point.ofValue(gpa, value),
         .bit, .varbit => switch (value) {
             .text => |text| {
                 const whole = try bits.read(gpa, kind, text);
@@ -238,7 +243,8 @@ fn readNumbers(elements: []const Value, numbers: []f64) Error!void {
 /// them. Only a vector has some.
 pub fn toNumbers(gpa: Allocator, value: []const u8) error{ OutOfMemory, TypeError }![]Value {
     switch (Kind.ofValue(value)) {
-        .hstore, .bit, .varbit, .macaddr, .macaddr8, .money => return error.TypeError,
+        .hstore, .bit, .varbit, .macaddr, .macaddr8 => return error.TypeError,
+        .money, .point => return error.TypeError,
         inline .vector, .halfvec => |kind| {
             const Own = vector.Of(comptime numbersOf(kind));
             const numbers = try gpa.alloc(Value, Own.dimensionsOf(value));
@@ -258,6 +264,7 @@ pub const Text = struct {
             .bit, .varbit => try bits.write(out, self.value),
             .macaddr, .macaddr8 => try mac_address.write(out, self.value),
             .money => try money.write(out, self.value),
+            .point => try point.write(out, self.value),
             inline .vector, .halfvec => |kind| {
                 try vector.write(comptime numbersOf(kind), out, self.value);
             },
@@ -284,6 +291,7 @@ pub fn order(a: []const u8, b: []const u8) Order {
         .hstore => hstore.order(a, b),
         .macaddr, .macaddr8 => mac_address.order(a, b),
         .money => money.order(a, b),
+        .point => point.order(a, b),
         inline .vector, .halfvec => |own| vector.order(comptime numbersOf(own), a, b),
     };
 }
@@ -292,6 +300,7 @@ pub fn order(a: []const u8, b: []const u8) Order {
 pub fn hash(hasher: anytype, value: []const u8) void {
     switch (Kind.ofValue(value)) {
         .hstore, .macaddr, .macaddr8, .money => hasher.update(value),
+        .point => point.hash(hasher, value),
         .bit, .varbit => bits.hash(hasher, value),
         inline .vector, .halfvec => |kind| vector.hash(comptime numbersOf(kind), hasher, value),
     }
@@ -308,6 +317,7 @@ pub fn appendKey(
         .bit, .varbit => try bits.appendKey(gpa, key, value),
         .macaddr, .macaddr8 => try mac_address.appendKey(gpa, key, value),
         .money => try money.appendKey(gpa, key, value),
+        .point => try point.appendKey(gpa, key, value),
         inline .vector, .halfvec => |kind| {
             try vector.appendKey(comptime numbersOf(kind), gpa, key, value);
         },
@@ -320,6 +330,7 @@ pub fn writeBinary(out: *Writer, value: []const u8) Writer.Error!void {
         .bit, .varbit => try bits.writeBinary(out, value),
         .macaddr, .macaddr8 => try mac_address.writeBinary(out, value),
         .money => try money.writeBinary(out, value),
+        .point => try point.writeBinary(out, value),
         inline .vector, .halfvec => |kind| {
             try vector.writeBinary(comptime numbersOf(kind), out, value);
         },
@@ -333,6 +344,7 @@ pub fn readBinary(gpa: Allocator, bytes: []const u8, kind: Kind, length: u32) Er
         .bit, .varbit => return bits.readBinary(gpa, kind, bytes),
         .macaddr, .macaddr8 => return mac_address.readBinary(gpa, kind, bytes),
         .money => return money.readBinary(gpa, bytes),
+        .point => return point.readBinary(gpa, bytes),
         inline .vector, .halfvec => |own| {
             return vector.readBinary(comptime numbersOf(own), gpa, bytes, length);
         },

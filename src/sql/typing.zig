@@ -41,6 +41,7 @@ const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const part_change = @import("part_change.zig");
 const pattern_list = @import("pattern_list.zig");
+const point = @import("point.zig");
 const planner = @import("planner.zig");
 const PlanNode = planner.PlanNode;
 const record_mod = @import("record.zig");
@@ -3980,7 +3981,8 @@ const Typing = struct {
                 }
                 const is_there = range_function.canCast(own, target) and
                     bits_function.canCast(own, target) and
-                    mac_address.canCast(own, target) and money.canCast(own, target);
+                    mac_address.canCast(own, target) and money.canCast(own, target) and
+                    point.canCast(own, target);
                 if (own.isOtherOwn(target) or own.isNoEnumOf(target) or !is_there) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
@@ -4082,6 +4084,10 @@ const Typing = struct {
                 if (hstore_function.isOwn(array)) {
                     try self.typeKey(subscript.places, scope);
                     return plain(.text);
+                }
+                if (point.isOwn(array)) {
+                    if (try self.typePlaces(subscript.places, scope)) return point.refuseSlices();
+                    return plain(.real);
                 }
                 const is_letter = isLetter(array, subscript.places);
                 if (!is_letter) try checkArray(array);
@@ -4389,11 +4395,21 @@ const Typing = struct {
         const of_range = range_function.signOfFunction(call.name);
         const of_vector = vector_function.signOfFunction(call.name);
         const has_function = trigram == null and network == null and of_range == null;
-        if (has_function and of_vector == null) return null;
+        const is_same = call.is_operator and std.mem.eql(u8, call.name, point.same_function);
+        if (has_function and of_vector == null and !is_same) return null;
         const sides = try self.sidesOf(call.args[0], call.args[1], scope);
+        if (is_same) {
+            if (!point.areOwn(sides.a, sides.b)) {
+                return self.missingOperator(sides.a, "~=", sides.b);
+            }
+            const own = extended.Kind.point.target(0);
+            for (call.args) |side| try self.give(side, own);
+            return plain(.boolean);
+        }
         if (of_vector) |sign| return try self.vectorDistance(expr, sign, &sides) orelse
             self.missingOperator(sides.a, sign, sides.b);
         if (std.mem.eql(u8, call.name, "tsquery_phrase")) {
+            if (try self.pointDistance(expr, &sides)) |target| return target;
             if (try self.vectorDistance(expr, "<->", &sides)) |target| return target;
         }
         if (of_range) |sign| if (try self.rangeSignType(sign, &sides)) |target| return target;
@@ -4444,8 +4460,10 @@ const Typing = struct {
     fn bitsType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
         const target = bits_function.resultOf(op, sides.a, sides.b) orelse
             mac_address.resultOf(op, sides.a, sides.b) orelse
-            money.resultOf(op, sides.a, sides.b) orelse return null;
-        if (op == .left_shift or op == .right_shift) {
+            money.resultOf(op, sides.a, sides.b) orelse
+            point.resultOf(op, sides.a, sides.b) orelse return null;
+        const is_shift = op == .left_shift or op == .right_shift;
+        if (is_shift and !point.areOwn(sides.a, sides.b)) {
             try self.give(sides.right, integer);
             return target;
         }
@@ -4459,9 +4477,12 @@ const Typing = struct {
     /// two that can be compared, and for other types.
     fn extendedSignType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
         if (try self.bitsType(op, sides)) |target| return target;
+        if (op == .@"and" or op == .@"or") return null;
+        if (point.areOwn(sides.a, sides.b)) {
+            return self.missingOperator(sides.a, op.sign(), sides.b);
+        }
         const is_own = hstore_function.isOwn(sides.a) or hstore_function.isOwn(sides.b);
         if (!is_own) return self.vectorSignType(op, sides);
-        if (op == .@"and" or op == .@"or") return null;
         if (try self.hstoreType(op, sides)) |target| return target;
         const is_equality = op == .equal or op == .not_equal;
         if (is_equality and areComparable(sides.a, sides.b)) return null;
@@ -4496,6 +4517,17 @@ const Typing = struct {
             else => {},
         }
         return self.missingOperator(sides.a, op.sign(), sides.b);
+    }
+
+    /// The type of `a <-> b` between two points. Null if none of the two is one.
+    fn pointDistance(self: *Typing, expr: *const Expr, sides: *const Sides) Error!?Target {
+        if (!point.areOwn(sides.a, sides.b)) return null;
+        const own = extended.Kind.point.target(0);
+        for ([_]*const Expr{ sides.left, sides.right }) |side| try self.give(side, own);
+        if (self.shared) |shared| {
+            try shared.operators.put(shared.arena, expr, point.distance_function);
+        }
+        return plain(.real);
     }
 
     /// The type of `a <-> b` and its like, or null if none of the two is a vector.
@@ -5241,6 +5273,7 @@ const Typing = struct {
             return bits_function.bit;
         }
         if (mac_address.resultOfCall(lower, types)) |target| return target;
+        if (point.resultOfCall(lower)) |target| return target;
         if (self.source.zone_use) |use| {
             const has_zone = for (types) |own| {
                 if (own.column_type == .timestamptz) break true;

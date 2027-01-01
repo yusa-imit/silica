@@ -2047,6 +2047,25 @@ SELECT sum(price), sum(price)::numeric FROM plans;
 - It has the sign `$`, whatever `lc_monetary` says, and a comma before each three digits. A program that computes with the
   value in the text is better off with `NUMERIC(12, 2)`.
 
+### Point Type
+
+| Type | Storage | Description |
+|------|---------|-------------|
+| `POINT` | 18 bytes | A place in a plane with two numbers of the type `DOUBLE PRECISION`: `(1.5,-2)` |
+
+```sql
+CREATE TABLE places (name TEXT, at POINT);
+INSERT INTO places VALUES ('library', '(1,2)'), ('station', point(4, 6));
+SELECT name, at[0] AS x, at[1] AS y, at <-> '(0,0)' AS distance FROM places ORDER BY at <-> '(0,0)' LIMIT 1;
+SELECT name FROM places WHERE at ~= '(4,6)';
+```
+
+- `a <-> b` is the distance. `a ~= b` says whether two are the same place, up to a millionth: there is no `=`, as in
+  PostgreSQL. `+` and `-` move a point, `*` and `/` turn and stretch it, and `a << b` says whether `a` is left of `b`.
+- PostgreSQL refuses `ORDER BY`, `DISTINCT` and `GROUP BY` of points. Here they go by the two numbers.
+- An index with `USING gist` is taken and makes nothing faster. The other types of geometry, such as `BOX` and
+  `POLYGON`, and a changed part (`SET at[0] = 1`) are errors.
+
 ### UUID Type
 
 | Type | Storage | Description |
