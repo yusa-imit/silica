@@ -69,3 +69,42 @@ test "a command of .system can write much, to stdout and to stderr" {
     const complaints = try tmp.dir.statFile(io, "errors", .{});
     try std.testing.expectEqual(300_000, complaints.size);
 }
+
+test "a separator, a text for NULL and the prompts stay until they are changed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "input",
+        .data =
+        \\.separator ;
+        \\.nullvalue none
+        \\.prompt first> next>
+        \\SELECT 1 AS a, NULL AS b;
+        \\.show
+        \\SELECT 'a longer text than the lines before this one' AS a, NULL AS b;
+        \\
+        ,
+    });
+    const input = try tmp.dir.openFile(io, "input", .{});
+    defer input.close(io);
+    const output = try tmp.dir.createFile(io, "output", .{});
+    defer output.close(io);
+    var shell = try std.process.spawn(io, .{
+        .argv = &.{ shell_exe, ":memory:", "--csv" },
+        .stdin = .{ .file = input },
+        .stdout = .{ .file = output },
+        .stderr = .{ .file = output },
+    });
+    const term = try shell.wait(io);
+    try std.testing.expectEqual(0, term.exited);
+
+    const text = try tmp.dir.readFileAlloc(io, "output", allocator, .unlimited);
+    defer allocator.free(text);
+    errdefer std.log.err("the output is {s}", .{text});
+    try std.testing.expect(std.mem.find(u8, text, "a;b\n1;none\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "prompt: \"first>\" \"next>\"\n") != null);
+    try std.testing.expectStringEndsWith(
+        text,
+        "a;b\na longer text than the lines before this one;none\n",
+    );
+}
