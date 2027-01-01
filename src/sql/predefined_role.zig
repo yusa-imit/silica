@@ -24,6 +24,8 @@ pub const write_all_data = "pg_write_all_data";
 pub const read_all_stats = "pg_read_all_stats";
 /// Stops the sessions of others
 pub const signal_backend = "pg_signal_backend";
+/// CHECKPOINT
+pub const checkpoint = "pg_checkpoint";
 /// COPY from a file of the server
 pub const read_files = "pg_read_server_files";
 /// COPY to a file of the server
@@ -37,7 +39,7 @@ pub const all = [_]Role{
     .{ .name = read_all_stats, .number = 3375 },
     .{ .name = "pg_stat_scan_tables", .number = 3377 },
     .{ .name = signal_backend, .number = 4200 },
-    .{ .name = "pg_checkpoint", .number = 4544 },
+    .{ .name = checkpoint, .number = 4544 },
     .{ .name = "pg_use_reserved_connections", .number = 4550 },
     .{ .name = read_files, .number = 4569 },
     .{ .name = write_files, .number = 4570 },

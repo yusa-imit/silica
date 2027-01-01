@@ -62,3 +62,27 @@ BEGIN;
 LOCK TABLE i1;
 --> ERROR 42809: cannot lock relation "i1"
 ROLLBACK;
+CHECKPOINT;
+BEGIN;
+CHECKPOINT;
+COMMIT;
+DROP DATABASE IF EXISTS nix;
+--> NOTICE: database "nix" does not exist, skipping
+DROP DATABASE IF EXISTS nix WITH (FORCE);
+--> NOTICE: database "nix" does not exist, skipping
+DROP DATABASE nix;
+--> ERROR 3D000: database "nix" does not exist
+BEGIN;
+DROP DATABASE IF EXISTS nix;
+--> ERROR 25001: DROP DATABASE cannot run inside a transaction block
+ROLLBACK;
+CREATE ROLE joe;
+SET ROLE joe;
+CHECKPOINT;
+--> ERROR 42501: permission denied to execute CHECKPOINT command
+RESET ROLE;
+GRANT pg_checkpoint TO joe;
+SET ROLE joe;
+CHECKPOINT;
+RESET ROLE;
+DROP ROLE joe;

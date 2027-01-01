@@ -755,6 +755,7 @@ pub const Planner = struct {
             .truncate => self.planTransaction(), // handled early in engine
             .create_sequence, .alter_sequence, .drop_sequence => self.planTransaction(),
             .alter_index, .alter_owner, .comment => self.planTransaction(),
+            .checkpoint, .drop_database => self.planTransaction(),
         };
     }
 

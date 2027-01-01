@@ -2536,6 +2536,9 @@ pub const Stmt = union(enum) {
     create_sequence: CreateSequenceStmt,
     alter_sequence: AlterSequenceStmt,
     drop_sequence: DropSequenceStmt,
+    checkpoint,
+    /// DROP DATABASE IF EXISTS, with the name of one that is not there.
+    drop_database: []const u8,
 
     pub fn deinit(self: *const Stmt, allocator: Allocator) void {
         _ = self;

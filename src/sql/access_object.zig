@@ -92,6 +92,8 @@ pub fn check(db: *Database, arena: Allocator, stmt: *const ast.Stmt) EngineError
         .cluster => |*cluster| if (cluster.table) |name| try own.ownsRelation(name),
         // They look at each table by themselves.
         .vacuum, .analyze, .lock => {},
+        .checkpoint => try own.mayCheckpoint(),
+        .drop_database => {},
         .select, .insert, .update, .delete, .merge, .explain, .execute, .call => {},
         .declare_cursor, .fetch, .close_cursor, .prepare, .deallocate => {},
         .create_role, .alter_role, .drop_role, .grant_role => {
@@ -324,6 +326,17 @@ const Check = struct {
             if (foreign_key.hasTable(names, info.parent)) return true;
             next = try self.arena.dupe(u8, info.parent);
         }
+    }
+
+    fn mayCheckpoint(self: *const Check) EngineError!void {
+        const db = self.db;
+        const needed = predefined_role.checkpoint;
+        if (self.asker.is(needed)) return;
+        const text = "permission denied to execute CHECKPOINT command";
+        const failed = access.refuse(db, "", text, .{});
+        const reason = "Only roles with privileges of the \"{s}\" role may execute this command.";
+        db.detail.explain(reason, .{needed});
+        return failed;
     }
 
     /// The query of a COPY goes through `access.checkRows`.
