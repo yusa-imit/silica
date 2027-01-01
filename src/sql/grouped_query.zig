@@ -128,7 +128,9 @@ pub const List = struct {
     ) EvalError!?[]const Value {
         const state = &run.entry.grouped;
         if (state.way == .planned) {
-            if (!try fill(db, state, &run.row, .{ .query = query, .form = .list })) return null;
+            // `run.row` would take note of what the query reads, and `fill` has to.
+            const row = run.row.outer.?; // SAFETY: `Run.start` has set it
+            if (!try fill(db, state, row, .{ .query = query, .form = .list })) return null;
             // It has a condition for that.
             run.entry.reads_row = true;
         }
@@ -401,6 +403,7 @@ const Groups = struct {
 
     /// Runs the query for all rows. False if the answers cannot be looked up.
     fn fill(self: *Groups, db: *Database, row: *const Row, way: explain.Way) !bool {
+        assert(row.is_read == null);
         var reads_row = false;
         const around: Row = .{
             .columns = &.{},

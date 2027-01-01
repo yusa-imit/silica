@@ -112,6 +112,12 @@ SELECT string_agg(id::text, ',' ORDER BY id) FROM a WHERE EXISTS (SELECT 1 FROM 
 --> 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60
 SELECT string_agg(id::text, ',' ORDER BY id) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a_id = a.id AND b.v = (SELECT max(v) FROM b c WHERE c.a_id = b.a_id AND c.v < 60));
 --> 41
+SELECT string_agg(id::text, ',' ORDER BY id) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND b.v > (SELECT max(c.v) - a.id FROM b c));
+--> 6,9,11,12,14,15,17,19,20,22,23,25,26,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60
+SELECT string_agg(id::text, ',' ORDER BY id) FROM a WHERE id > 7 AND EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND EXISTS (SELECT 1 FROM b c WHERE c.a_id = b.v AND c.v < a.id));
+--> 9,10,12,13,16,17,19,20,21,22,23,24,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60
+SELECT string_agg(id::text, ',' ORDER BY id) FROM a WHERE EXISTS (SELECT 1 FROM b WHERE b.a_id = a.id AND b.v IN (SELECT a.n FROM b c WHERE c.a_id = b.a_id));
+--> 11,59
 WITH q AS MATERIALIZED (SELECT * FROM b WHERE v > 20) SELECT string_agg((SELECT count(*) FROM q WHERE q.a_id = a.id)::text, ',' ORDER BY id) FROM a;
 --> 4,3,3,3,4,3,2,4,4,3,4,4,3,5,4,3,5,2,4,4,2,5,3,3,5,3,2,4,2,4,3,3,4,3,4,4,4,3,4,3,3,4,2,4,3,3,3,2,4,3,4,4,2,5,2,3,5,2,4,5
 UPDATE a SET n = (SELECT count(*) FROM b WHERE a_id = a.id);
