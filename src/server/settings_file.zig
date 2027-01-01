@@ -14,6 +14,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Environ = std.process.Environ;
 const ConfigManager = silica.config_manager.ConfigManager;
+const FileLine = silica.config_manager.FileLine;
 const Setting = @import("options.zig").Setting;
 
 const log = std.log.scoped(.settings_file);
@@ -67,21 +68,31 @@ fn useText(
 ) Allocator.Error!void {
     var lines: Lines = .{ .arena = arena, .rest = Lines.init(text) };
     while (try lines.next()) |line| {
+        const number = lines.number;
         const setting = parse(arena, line) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            log.warn("{s}:{d}: this is not 'name = value'", .{ path, lines.number });
+            log.warn("{s}:{d}: this is not 'name = value'", .{ path, number });
+            try config.noteLine(.{ .path = path, .number = number, .problem = .syntax });
             continue;
         } orelse continue;
-        config.setInitial(setting.name, setting.value) catch |err| switch (err) {
+        const name, const value = .{ setting.name, setting.value };
+        const problem: ?FileLine.Problem = if (config.setInitial(name, value)) |_|
+            null
+        else |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.UnknownParameter => {}, // It may be for a newer version.
-            else => log.warn("{s}:{d}: {s} cannot be '{s}'", .{
-                path,
-                lines.number,
-                setting.name,
-                setting.value,
-            }),
+            error.UnknownParameter => .unknown, // It may be for a newer version.
+            else => refused: {
+                log.warn("{s}:{d}: {s} cannot be '{s}'", .{ path, number, name, value });
+                break :refused .refused;
+            },
         };
+        try config.noteLine(.{
+            .path = path,
+            .number = number,
+            .name = name,
+            .value = value,
+            .problem = problem,
+        });
     }
 }
 
@@ -213,7 +224,8 @@ test "what the settings are with a silica.conf of the user" {
     try tmp.dir.createDirPath(io, ".config/silica");
     try tmp.dir.writeFile(io, .{
         .sub_path = ".config/silica/silica.conf",
-        .data = "work_mem = 9MB\nof_a_newer_version = 1\nwork_mem = 8MB\nlock_timeout = 2s\n",
+        .data = "work_mem = 9MB\nof_a_newer_version = 1\nwork_mem = 8MB\n" ++
+            "lock_timeout = 2s\n\nwhat is this\nport = many\nwork_mem = much\n",
     });
     const home = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(home);
@@ -228,7 +240,57 @@ test "what the settings are with a silica.conf of the user" {
     try use(io, testing.allocator, &environ_map, config);
     try testing.expectEqualStrings("8MB", config.get("work_mem").?);
     try testing.expectEqualStrings("2s", config.get("lock_timeout").?);
+    try expectRows(
+        &database,
+        "SELECT right(sourcefile, 12) || ':' || sourceline, seqno, name, setting, applied, " ++
+            "error FROM pg_file_settings",
+        "/silica.conf:1 1 work_mem 9MB false NULL;" ++
+            "/silica.conf:2 2 of_a_newer_version 1 false unrecognized configuration parameter;" ++
+            "/silica.conf:3 3 work_mem 8MB true NULL;" ++
+            "/silica.conf:4 4 lock_timeout 2s true NULL;" ++
+            "/silica.conf:6 5 NULL NULL false syntax error;" ++
+            "/silica.conf:7 6 port many false unrecognized configuration parameter;" ++
+            "/silica.conf:8 7 work_mem much false setting could not be applied;",
+    );
+    const shown = "SELECT setting, source, sourceline FROM pg_settings " ++
+        "WHERE name IN ('work_mem', 'statement_timeout') ORDER BY name";
+    try expectRows(&database, shown, "0 default NULL;8192 configuration file 3;");
+    for ([_][]const u8{ "CREATE ROLE reader", "SET ROLE reader" }) |sql| {
+        var result = try database.exec(sql);
+        result.close(testing.allocator);
+    }
+    try expectRows(&database, shown, "0 default NULL;8192 configuration file NULL;");
+    try testing.expectError(
+        error.PermissionDenied,
+        database.exec("SELECT count(*) FROM pg_file_settings"),
+    );
+    var back = try database.exec("RESET ROLE");
+    back.close(testing.allocator);
     try config.set("work_mem", "16MB");
+    try expectRows(&database, shown, "0 default NULL;16384 session NULL;");
     try config.reset("work_mem");
     try testing.expectEqualStrings("8MB", config.get("work_mem").?);
+}
+
+/// `expected` has the values of each row, with a blank between them.
+fn expectRows(database: *silica.engine.Database, sql: []const u8, expected: []const u8) !void {
+    var result = try database.exec(sql);
+    defer result.close(testing.allocator);
+    var found: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer found.deinit();
+    while (try result.rows.?.next()) |next_row| {
+        var row = next_row;
+        defer row.deinit();
+        for (row.values, 0..) |value, i| {
+            if (i > 0) try found.writer.writeByte(' ');
+            switch (value) {
+                .text => |text| try found.writer.writeAll(text),
+                .integer => |number| try found.writer.print("{d}", .{number}),
+                .boolean => |truth| try found.writer.print("{}", .{truth}),
+                else => try found.writer.writeAll("NULL"),
+            }
+        }
+        try found.writer.writeByte(';');
+    }
+    try testing.expectEqualStrings(expected, found.written());
 }

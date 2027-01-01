@@ -162,7 +162,75 @@ test "only a superuser can begin the numbers again" {
     try a.run("CREATE ROLE reader");
     try a.run("SET ROLE reader");
     try a.expectError(error.InvalidArgument, "SELECT pg_stat_reset()");
+    try a.expectError(error.InvalidArgument, "SELECT pg_stat_reset_shared('bgwriter')");
     try a.expect("SELECT tup_inserted FROM pg_stat_database", "100");
+}
+
+test "what a transaction has done until now" {
+    var a = try begin();
+    defer a.deinit();
+    for (0..20) |i| {
+        var buffer: [60]u8 = undefined;
+        try a.run(try std.fmt.bufPrint(&buffer, "CREATE TABLE u{d:0>2} (id INTEGER)", .{i}));
+    }
+    const own = "SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, " ++
+        "n_tup_upd, n_tup_del FROM pg_stat_xact_user_tables WHERE relname IN ('t', 'u07') " ++
+        "ORDER BY 1";
+    try a.expect(own, "t|0|0|0|0|0|0|0;u07|0|0|NULL|NULL|0|0|0");
+    try a.run("BEGIN");
+    try a.expect("SELECT count(x) FROM t", "100");
+    try a.run("UPDATE t SET x = 'b' WHERE id IN (7, 8)");
+    // More tables than a session counts side by side.
+    for (0..20) |i| {
+        var buffer: [60]u8 = undefined;
+        try a.run(try std.fmt.bufPrint(&buffer, "INSERT INTO u{d:0>2} VALUES (1), (2)", .{i}));
+    }
+    try a.run("DELETE FROM t WHERE id = 9");
+    try a.expect(own, "t|1|100|2|3|0|2|1;u07|0|0|NULL|NULL|2|0|0");
+    try a.expect(
+        "SELECT n_tup_ins, n_tup_upd FROM pg_stat_user_tables WHERE relname = 't'",
+        "100|0",
+    );
+    try a.run("COMMIT");
+    try a.expect(own, "t|0|0|0|0|0|0|0;u07|0|0|NULL|NULL|0|0|0");
+    const all = "SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, " ++
+        "n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE relname IN ('t', 'u07') ORDER BY 1";
+    try a.expect(all, "t|1|100|2|3|100|2|1;u07|0|0|NULL|NULL|2|0|0");
+}
+
+test "the numbers of what all databases share" {
+    var a = try begin();
+    defer a.deinit();
+    const since = "SELECT b.stats_reset > d.stats_reset, a.stats_reset > d.stats_reset " ++
+        "FROM pg_stat_bgwriter b, pg_stat_archiver a, pg_stat_database d";
+    try a.expect(since, "f|f");
+    try a.expect("SELECT pg_stat_reset_shared('bgwriter')", "");
+    try a.expect(since, "t|f");
+    try a.expect("SELECT buffers_checkpoint, checkpoints_req FROM pg_stat_bgwriter", "0|0");
+    try a.expect("SELECT pg_stat_reset_shared('archiver'), pg_stat_reset_shared('io')", "|");
+    try a.expect(since, "t|t");
+    try a.expect("SELECT pg_stat_reset_shared(NULL) IS NULL", "t");
+    try a.expectError(error.InvalidArgument, "SELECT pg_stat_reset_shared('x')");
+}
+
+test "where the rows are" {
+    var a = try begin();
+    defer a.deinit();
+    try a.run("CREATE VIEW v AS SELECT 1 AS one");
+    try a.expect(
+        "SELECT pg_relation_filenode('t') = 't'::regclass, pg_relation_filenode('t_g') > 0, " ++
+            "pg_relation_filenode('v'), pg_relation_filenode('pg_class'), " ++
+            "pg_relation_filenode('pg_stat_user_tables'), pg_relation_filenode(1)",
+        "t|t|NULL|1259|NULL|NULL",
+    );
+    try a.expect("SELECT pg_relation_filepath('v'), pg_relation_filepath(1)", "NULL|NULL");
+    try a.expect(
+        "SELECT pg_tablespace_size('pg_default') = pg_database_size(current_database()), " ++
+            "pg_tablespace_size(oid) > 0, pg_tablespace_size(1) FROM pg_tablespace ORDER BY oid",
+        "t|t|NULL;t|f|NULL",
+    );
+    try a.expectError(error.InvalidArgument, "SELECT pg_tablespace_size('x')");
+    try a.expect("SELECT count(*) FROM pg_publication_tables", "0");
 }
 
 test "without an archive" {

@@ -131,8 +131,9 @@ A commit waits for the disk whatever `synchronous_commit` says.
 3. `/etc/silica/silica.conf`
 
 A line that is no setting, or has a value that the setting cannot have, is left out with a warning in the log. A name
-that silica does not know is left out. What [ALTER ROLE and ALTER DATABASE](#the-statements) have stored wins over the
-file, and the settings that a client sends when it connects win over both.
+that silica does not know is left out. `SELECT * FROM pg_file_settings` shows the lines that a session has read, and
+what is wrong with them. What [ALTER ROLE and ALTER DATABASE](#the-statements) have stored wins over the file, and the
+settings that a client sends when it connects win over both.
 
 The shell and the library do not read it. A program that uses the library says `SET` after `open`, or stores the
 settings in the database with ALTER DATABASE.

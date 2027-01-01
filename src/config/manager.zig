@@ -83,6 +83,30 @@ pub const Setting = struct {
     }
 };
 
+/// A line of `silica.conf`.
+pub const FileLine = struct {
+    path: []const u8,
+    number: u32,
+    /// Empty if the line makes no sense, as the value is then.
+    name: []const u8 = "",
+    value: []const u8 = "",
+    problem: ?Problem = null,
+
+    pub const Problem = enum {
+        syntax,
+        unknown,
+        refused,
+
+        pub fn text(problem: Problem) []const u8 {
+            return switch (problem) {
+                .syntax => "syntax error",
+                .unknown => "unrecognized configuration parameter",
+                .refused => "setting could not be applied",
+            };
+        }
+    };
+};
+
 pub const ConfigManager = struct {
     allocator: Allocator,
     settings: std.ArrayList(Setting) = .empty,
@@ -101,6 +125,8 @@ pub const ConfigManager = struct {
     holds: std.ArrayList(Hold) = .empty,
     /// How many there have been.
     hold_count: u64 = 0,
+    /// The settings in the file of the server, for `pg_file_settings`. They have own copies.
+    file_lines: std.ArrayList(FileLine) = .empty,
 
     /// What a setting was before a change.
     const Change = struct {
@@ -131,6 +157,41 @@ pub const ConfigManager = struct {
             if (setting.is_custom) self.freeDefinition(setting.definition);
         }
         self.settings.deinit(self.allocator);
+        for (self.file_lines.items) |*line| self.freeLine(line);
+        self.file_lines.deinit(self.allocator);
+    }
+
+    /// Takes note of a line of a file whose setting `setInitial` has taken, or not.
+    pub fn noteLine(self: *ConfigManager, line: FileLine) Allocator.Error!void {
+        try self.file_lines.ensureUnusedCapacity(self.allocator, 1);
+        const gpa = self.allocator;
+        const path = try gpa.dupe(u8, line.path);
+        errdefer gpa.free(path);
+        const name = try gpa.dupe(u8, line.name);
+        errdefer gpa.free(name);
+        const value = try gpa.dupe(u8, line.value);
+        self.file_lines.appendAssumeCapacity(.{
+            .path = path,
+            .number = line.number,
+            .name = name,
+            .value = value,
+            .problem = line.problem,
+        });
+    }
+
+    fn freeLine(self: *ConfigManager, line: *const FileLine) void {
+        for ([_][]const u8{ line.path, line.name, line.value }) |text| self.allocator.free(text);
+    }
+
+    /// The line that a setting has its first value from, or null if it is not from a file.
+    pub fn lineOf(self: *const ConfigManager, name: []const u8) ?*const FileLine {
+        var place = self.file_lines.items.len;
+        while (place > 0) {
+            place -= 1;
+            const line = &self.file_lines.items[place];
+            if (line.problem == null and std.ascii.eqlIgnoreCase(line.name, name)) return line;
+        }
+        return null;
     }
 
     /// Adds a setting. `definition` has to outlive the manager.
