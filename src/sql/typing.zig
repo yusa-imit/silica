@@ -1830,8 +1830,8 @@ const Typing = struct {
                 return self.returning(delete.returning, &scope, shown);
             },
             .merge => |merge| {
-                try self.mergeRows(&merge);
-                return null;
+                const both = try self.mergeRows(&merge);
+                return self.returning(merge.returning, &both, shown);
             },
             .call => |*call| return self.outputsOf(call),
             .create_table, .declare_cursor => {
@@ -1998,31 +1998,50 @@ const Typing = struct {
         return own;
     }
 
-    fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!void {
+    /// Returns the columns of both sides, in the order that `*` has in RETURNING.
+    fn mergeRows(self: *Typing, merge: *const ast.MergeStmt) Error!Scope {
         const target = try self.targetColumns(merge.target, merge.target_alias);
         const source = try self.fromColumns(merge.source, &.{}, &.{});
         const both: Scope = .{
-            .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ target, source }),
+            .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ source, target }),
         };
         try self.condition(merge.on, &both, "JOIN/ON");
         for (merge.when_clauses) |clause| {
-            if (clause.extra_cond) |extra| try self.condition(extra, &both, "WHEN");
+            // A clause for rows without a partner sees one of the tables alone.
+            const visible: Scope = switch (clause.condition) {
+                .matched => both,
+                .not_matched => .{ .columns = source },
+                .not_matched_source => .{ .columns = target },
+            };
+            if (clause.extra_cond) |extra| try self.condition(extra, &visible, "WHEN");
             switch (clause.action) {
                 .delete, .nothing => {},
-                .update => |update| try self.assign(update.assignments, &both),
+                .update => |update| try self.assignIn(update.assignments, target, &visible),
                 .insert => |insert| for (insert.values, 0..) |value, i| {
                     try self.noteInserted(target, insert.columns, i, value);
-                    const own = try self.typeOf(value, &both);
+                    const own = try self.typeOf(value, &visible);
                     try self.put(value, own, insertedColumn(target, insert.columns, i));
                 },
             }
         }
+        return both;
     }
 
+    /// The columns of the target are the first ones of `scope`.
     fn assign(self: *Typing, assignments: []const ast.Assignment, scope: *const Scope) Error!void {
+        return self.assignIn(assignments, scope.columns, scope);
+    }
+
+    fn assignIn(
+        self: *Typing,
+        assignments: []const ast.Assignment,
+        target: []const Column,
+        scope: *const Scope,
+    ) Error!void {
+        const own_scope: Scope = .{ .columns = target };
         for (assignments) |assignment| {
             const own = try self.typeOf(assignment.value, scope);
-            const column = scope.find(.{ .name = assignment.column });
+            const column = own_scope.find(.{ .name = assignment.column });
             try self.checkText(assignment.value, column);
             try self.put(assignment.value, own, .{ .name = assignment.column, .type = column });
         }

@@ -174,7 +174,9 @@ const Statement = struct {
     fn hasCompany(self: *const Statement) EngineError!bool {
         if (self.callsCompany() or self.taken != null) return true;
         for (self.begun.items) |change| {
-            if (change.triggers.hasAnyBefore() or change.writer.batch != null) return true;
+            const writer = &change.writer;
+            if (change.triggers.hasAnyBefore() or writer.batch != null) return true;
+            if (writer.is_prompt) return true;
             // A query in ON CONFLICT or RETURNING runs when some rows are written.
             if (change.conflictClause() != null and self.has_queries) return true;
             const reads = change.work != .insert or change.conflictClause() != null or
@@ -381,7 +383,7 @@ const Statement = struct {
 };
 
 /// One INSERT, UPDATE, DELETE or MERGE.
-const Change = struct {
+pub const Change = struct {
     statement: *Statement,
     plan: *const LogicalPlan,
     ops: *OperatorChain = undefined,
@@ -423,6 +425,12 @@ const Change = struct {
         self.triggers = try .load(db, statement.arena, &self.target, events);
         const calls_company = statement.callsCompany();
         self.writer = .init(db, statement.arena, &self.target, &self.triggers, calls_company);
+        if (self.work == .merge and self.plan.returning != null and
+            self.target.hidden_table != null)
+        {
+            // A row has a place only when it is written.
+            self.writer.is_prompt = true;
+        }
         if (self.target.table.isPartitioned()) {
             const writer = &self.writer;
             writer.leaves = try .create(db, statement.arena, &self.target, writer, events);
@@ -452,7 +460,8 @@ const Change = struct {
             .delete => if (self.is_instead) try self.deleteInstead() else try self.deleteRows(),
             .merge => |*merge| {
                 const taken = if (self.statement.taken) |*taken| taken else null;
-                try merge.run(self.plan.root, self.ops, taken, &self.writer);
+                const returned = if (self.plan.returning == null) null else self;
+                try merge.run(self.plan.root, self.ops, taken, &self.writer, returned);
             },
         }
     }
@@ -648,7 +657,7 @@ const Change = struct {
     }
 
     /// The table that has a row that was written: the target, or a partition of it.
-    fn targetOf(self: *Change, row: *const ChangedRow) EngineError!*const WriteTarget {
+    pub fn targetOf(self: *Change, row: *const ChangedRow) EngineError!*const WriteTarget {
         const leaves = self.writer.leaves orelse return &self.target;
         return &(try leaves.leafNamed(row.partition)).target;
     }
@@ -859,7 +868,7 @@ const Change = struct {
     // ── RETURNING ──
 
     /// Computes what RETURNING gives for a row.
-    fn returnRow(self: *Change, row: *const Row) EngineError!void {
+    pub fn returnRow(self: *Change, row: *const Row) EngineError!void {
         const returning = self.plan.returning orelse return;
         const gpa = self.statement.db.allocator;
         try self.returned.ensureUnusedCapacity(gpa, 1);

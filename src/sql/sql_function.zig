@@ -170,10 +170,7 @@ pub fn countOf(
         return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const columns = switch (statement orelse return null) {
         .select => |query| query.columns,
-        .insert => |insert| insert.returning,
-        .update => |update| update.returning,
-        .delete => |delete| delete.returning,
-        else => null,
+        else => |*other| other.returning(),
     } orelse return null;
     for (columns) |*column| if (column.* != .expr) return null;
     return columns.len;

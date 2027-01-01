@@ -386,14 +386,14 @@ pub const Join = struct {
         self.row = null;
         self.row = self.rows.next() catch |err| return engine.rowError(err);
         const row = if (self.row) |*row| row else return null;
-        if (self.key_place == null) self.key_place = findKey(row);
+        if (self.key_place == null) self.key_place = findKey(row.columns);
         return row;
     }
 
     /// The scan of the target gives its columns, the hidden ones if they are asked for, and the
     /// key behind them.
-    fn findKey(row: *const Row) usize {
-        for (row.columns, 0..) |column, i| {
+    pub fn findKey(columns: []const []const u8) usize {
+        for (columns, 0..) |column, i| {
             if (std.mem.eql(u8, executor.bareName(column), select_plan.row_key)) return i;
         }
         unreachable; // SAFETY: `withKey` puts it there, and joins keep all columns.

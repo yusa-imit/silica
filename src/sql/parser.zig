@@ -900,11 +900,6 @@ pub const Parser = struct {
         const with_count = self.with_names.items.len;
         defer self.with_names.shrinkRetainingCapacity(with_count);
         const with = try self.parseWith(true);
-        if (self.check(.kw_merge)) {
-            var merge = try self.parseMerge();
-            merge.with = with;
-            return .{ .merge = merge };
-        }
         if (try self.parseChange(with)) |change| return change;
         self.takes_into = true;
         defer self.takes_into = false;
@@ -931,6 +926,11 @@ pub const Parser = struct {
                 var delete = try self.parseDelete();
                 delete.with = with;
                 return .{ .delete = delete };
+            },
+            .kw_merge => {
+                var merge = try self.parseMerge();
+                merge.with = with;
+                return .{ .merge = merge };
             },
             else => return null,
         }
@@ -1581,9 +1581,6 @@ pub const Parser = struct {
         const start = self.peek();
         const with: ast.With = if (self.match(.kw_with)) try self.parseWith(false) else .{};
         const word = self.peek();
-        if (word.type == .kw_merge) {
-            return self.refuse(word, "0A000", "MERGE not supported in WITH query", .{});
-        }
         if (try self.parseChange(with)) |change| {
             if (takes_changes) return .{ .change = try self.arena.create(ast.Stmt, change) };
             const text = "WITH clause containing a data-modifying statement " ++
@@ -2682,6 +2679,7 @@ pub const Parser = struct {
             try self.addError(self.peek(), "MERGE must have at least one WHEN clause");
             return error.ParseFailed;
         }
+        const returning = if (self.match(.kw_returning)) try self.parseResultColumns() else null;
         return .{
             .target = target.name,
             .is_only = target.is_only,
@@ -2689,6 +2687,7 @@ pub const Parser = struct {
             .source = source,
             .on = on,
             .when_clauses = clauses.items,
+            .returning = returning,
         };
     }
 
