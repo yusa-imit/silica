@@ -5,6 +5,9 @@
 //! function with the types of its arguments, and the name of that one has them behind a mark:
 //! `overload.zig` says which names functions have. Only the record without them is in the catalog,
 //! and `stored_function.read` puts the types of the name into what it reads.
+//!
+//! It is the same with a parameter that is a `record`, but each of them has a type of its own, and
+//! stays a `record` if the argument is a row without a type, such as `ROW(1, 2)`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -86,7 +89,7 @@ pub const Kind = enum(u8) {
 
 pub fn has(function: *const StoredFunction) bool {
     return for (function.declared) |*parameter| {
-        if (Kind.of(parameter.type) != null) break true;
+        if (Kind.of(parameter.type) != null or parameter.type.isAnyRow()) break true;
     } else false;
 }
 
@@ -139,6 +142,8 @@ pub const Unknown = struct {
 pub const Types = struct {
     element: ?Target = null,
     compatible: ?Target = null,
+    /// One for each parameter that is a `record`, as far as there are arguments for them.
+    rows: []const Target = &.{},
 
     /// What CREATE FUNCTION takes them for when it looks at a body, as PostgreSQL does.
     pub const example: Types = .{ .element = integer, .compatible = integer };
@@ -172,8 +177,12 @@ pub fn settle(
 ) Allocator.Error!?Types {
     var types: Types = .{};
     var compatible: std.ArrayList(Target) = .empty;
+    var rows: std.ArrayList(Target) = .empty;
     var has_compatible = false;
     for (parameters[0..given.len], given) |*parameter, own| {
+        if (parameter.type.isAnyRow()) {
+            try rows.append(arena, if (own.column_type == .record) own else parameter.type);
+        }
         const kind = Kind.of(parameter.type) orelse continue;
         has_compatible = has_compatible or kind.isCompatible();
         if (own.column_type == .untyped) continue;
@@ -185,6 +194,7 @@ pub fn settle(
             if (!isSame(known, element)) return null;
         } else types.element = element;
     }
+    types.rows = rows.items;
     if (has_compatible) types.compatible = common(compatible.items) orelse return null;
     for (parameters[0..given.len]) |*parameter| {
         const kind = Kind.of(parameter.type) orelse continue;
@@ -259,6 +269,7 @@ fn writeName(out: *std.Io.Writer, name: []const u8, types: *const Types) std.Io.
     for ([_]?Target{ types.element, types.compatible }) |known| {
         try stored_function.writeType(out, known orelse .{ .column_type = .untyped });
     }
+    for (types.rows) |row| try stored_function.writeType(out, row);
 }
 
 /// The name that the function has in the catalog, and the types behind it.
@@ -275,9 +286,16 @@ pub fn keptName(name: []const u8) []const u8 {
 
 /// Gives the parameters and the result of a function the types that stand in its name.
 pub fn apply(function: *StoredFunction, declared: []Parameter, types: *const Types) void {
+    var row_count: usize = 0;
     for (declared) |*parameter| {
-        parameter.polymorphic = Kind.of(parameter.type) orelse continue;
-        parameter.type = types.of(parameter.type) orelse continue;
+        const stated = parameter.type;
+        if (stated.isAnyRow() and row_count < types.rows.len) {
+            parameter.type = types.rows[row_count];
+            row_count += 1;
+        } else if (Kind.of(stated) != null) {
+            parameter.type = types.of(stated) orelse stated;
+        } else continue;
+        parameter.stated = stated;
     }
     if (function.aggregate) |*own| own.state = types.of(own.state) orelse own.state;
     if (function.result.kind != .value) return;

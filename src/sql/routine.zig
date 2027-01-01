@@ -188,6 +188,10 @@ fn checkBody(
                 const text = "SQL functions cannot return type trigger";
                 return db.refuse("42P13", "", text, .{});
             }
+            for (function.parameters) |*parameter| if (parameter.type.isAnyRow()) {
+                const text = "SQL functions cannot have arguments of type record";
+                return db.refuse("42P13", "", text, .{});
+            };
             if (!is_checked) {
                 // A call says what is wrong with it.
             } else if (function.has_statements) {

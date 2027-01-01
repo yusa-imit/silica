@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SEARCH DEPTH FIRST BY` and `SEARCH BREADTH FIRST BY` of `WITH RECURSIVE`: a column with the order of a tree.
 - `money(5)`, `macaddr('08002b010203')`, `regclass('users')`, `name('abc')` and `oid('5')` are casts, as `date('...')`
   was already, and so are `status('open')` for an enum and `price(5)` for a domain. They were unknown functions.
+- A function in PL/pgSQL can have parameters of the type `record`, for rows of any table or query. It was an error.
 - `CHECKPOINT`, and `DROP DATABASE IF EXISTS` for a database that is not there, as scripts use them. They were errors.
 - **The shell can edit, repeat and complete statements**: the arrow keys and those of Emacs move in a statement of
   several lines and bring back earlier ones, and Tab completes keywords, functions, commands, tables and columns. An
