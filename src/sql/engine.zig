@@ -77,6 +77,7 @@ const ChangedRow = trigger_mod.ChangedRow;
 const catalog_mod = @import("catalog.zig");
 const OuterValues = @import("outer_values.zig").OuterValues;
 const overload = @import("overload.zig");
+const own_cast = @import("own_cast.zig");
 const own_function = @import("own_function.zig");
 const own_setting = @import("own_setting.zig");
 const planner_mod = @import("planner.zig");
@@ -9405,6 +9406,9 @@ pub const Database = struct {
             },
             .schema => |*own| return .{ .message = try schema_mod.execute(self, arena.?, own) },
             .extension => |*own| return .{ .message = try extension.execute(self, arena.?, own) },
+            .cast => |*own| {
+                return .{ .message = try own_cast.execute(self, arena.?.allocator(), own) };
+            },
             .create_type => |*create| {
                 try enum_type.create(self, create);
                 return .{ .message = "CREATE TYPE" };
@@ -10235,6 +10239,7 @@ pub const Database = struct {
                 .findFunction = @ptrCast(&catalogFindFunction),
                 .hasFunctionOfRow = @ptrCast(&catalogHasFunctionOfRow),
                 .hasInstead = @ptrCast(&catalogHasInstead),
+                .hasCast = @ptrCast(&catalogHasCast),
             },
         };
     }
@@ -10289,6 +10294,13 @@ pub const Database = struct {
             if (std.mem.eql(u8, each.name, column)) return .ofColumn(each);
         }
         return null;
+    }
+
+    fn catalogHasCast(self: *Database, from: cast.Target, to: cast.Target) bool {
+        var arena: std.heap.ArenaAllocator = .init(self.allocator);
+        defer arena.deinit();
+        const found = own_cast.find(&self.catalog, arena.allocator(), from, to) catch null;
+        return if (found) |own| own.context != .explicit else false;
     }
 
     fn catalogFindRowType(self: *Database, name: []const u8) ?*const Composite {

@@ -10,6 +10,7 @@ const catalog = @import("catalog.zig");
 const Dependents = @import("dependents.zig").Dependents;
 const extension = @import("extension.zig");
 const overload = @import("overload.zig");
+const own_cast = @import("own_cast.zig");
 const sequence_text = @import("sequence_text.zig");
 const stored_text = @import("stored_text.zig");
 const StoredText = stored_text.StoredText;
@@ -97,6 +98,7 @@ pub fn list(snapshot: *Snapshot, arena: Allocator) ![]const Dependency {
             .record, .nothing, .trigger => {},
         }
     }
+    for (try own_cast.all(&snapshot.catalog, arena)) |own| try all.addCast(own);
     for (&system_operators.classes) |*class| {
         const name = class.extension orelse continue;
         if (!try snapshot.catalog.hasEntry(.extension, name)) continue;
@@ -153,6 +155,17 @@ const List = struct {
             const needs: Object = .{ .class = .pg_type, .number = known.number };
             return self.add(.{ .object = object, .column = column, .needs = needs });
         }
+    }
+
+    fn addCast(self: *List, own: *const own_cast.Cast) !void {
+        const entry = try own_cast.entryName(self.arena, own.source, own.target);
+        const number = try self.snapshot.numberFor("cast", entry, "");
+        const object: Object = .{ .class = .pg_cast, .number = number };
+        try self.addType(object, 0, own.source);
+        try self.addType(object, 0, own.target);
+        if (own.function.len == 0) return;
+        const function = try self.snapshot.numberFor("function", own.function, "");
+        try self.add(.{ .object = object, .needs = .{ .class = .pg_proc, .number = function } });
     }
 
     fn addSerial(self: *List, table: anytype, column: anytype) !void {

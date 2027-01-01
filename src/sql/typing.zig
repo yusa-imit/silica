@@ -47,6 +47,7 @@ const json_fields = @import("json_fields.zig");
 const json_function = @import("json_function.zig");
 const json_path = @import("json_path.zig");
 const overload = @import("overload.zig");
+const own_cast = @import("own_cast.zig");
 const own_function = @import("own_function.zig");
 const polymorphic = @import("polymorphic.zig");
 const reason = @import("reason.zig");
@@ -122,6 +123,7 @@ pub const Uses = struct {
     row_calls: std.ArrayList([]const u8) = .empty,
     /// The functions of a user.
     calls: std.ArrayList(Call) = .empty,
+    casts: std.ArrayList(*const own_cast.Cast) = .empty,
 
     /// The first name is the one in the statement, and the second that of the catalog.
     pub const Call = struct { name: []const u8, function: []const u8 };
@@ -410,7 +412,7 @@ pub fn shareTypes(
 ) Error!ast.Stmt {
     const is_open_call = stmt == .call and stmt.call.overload == .open;
     const has_places = is_open_call or rewrite.any(SharedPlaces{}, ast.Stmt, stmt);
-    if (!needs_types and !has_places) return stmt;
+    if (!needs_types and !has_places and !try hasCasts(source)) return stmt;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -427,6 +429,12 @@ pub fn shareTypes(
     if (shared.procedure) |name| typed.call.overload = .{ .one = name };
     if (known.shown == .none or typed != .select or !hasNamedNumbers(columns)) return typed;
     return .{ .select = try shared.withNames(&typed.select, columns.?, known.shown) };
+}
+
+/// Whether somebody has made a cast, which any expression can need.
+fn hasCasts(source: Source) Error!bool {
+    return source.catalog.hasEntries(.cast) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
 }
 
 /// Whether what reads one of these columns can have to go through `shareTypes` or `shareTypesIn`.
@@ -450,7 +458,8 @@ pub fn shareTypesIn(
     columns: []const Column,
 ) Error!*const Expr {
     if (!needTypes(columns) and !rewrite.any(SharedPlaces{}, *const Expr, expr) and
-        !rewrite.any(RowNames{ .columns = columns }, *const Expr, expr)) return expr;
+        !rewrite.any(RowNames{ .columns = columns }, *const Expr, expr) and
+        !try hasCasts(source)) return expr;
     var shared: Shared = .{ .arena = arena.allocator() };
     var typing: Typing = .{
         .arena = arena,
@@ -884,6 +893,12 @@ const Shared = struct {
     json_rows: std.AutoHashMapUnmanaged(*const Expr, *const Composite) = .empty,
     /// The functions that make a text of the number of an object, or the number of a text.
     names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The values that change by a cast of a user, with the function in the catalog that does it.
+    /// Without one, their text does.
+    own_casts: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
+    /// The queries of INSERT with such values, and the functions for their columns. Null is for a
+    /// column that goes in as it is.
+    inserted: std.AutoHashMapUnmanaged(*const ast.SelectStmt, []const ?[]const u8) = .empty,
     /// The rows that need the names of the objects in them. See `object_names.zig`.
     row_names: std.AutoHashMapUnmanaged(*const Expr, []const u8) = .empty,
     /// The texts that are a list of names, with the function for each of them.
@@ -973,18 +988,10 @@ const Shared = struct {
         columns: []const Column,
         shown_columns: Shown,
     ) Allocator.Error!ast.SelectStmt {
-        const alias = "result";
-        const inner = try self.arena.create(ast.SelectStmt);
-        inner.* = select.*;
-        // Only the WITH of the statement itself can change rows.
-        inner.with = .{};
-        const names = try self.arena.alloc([]const u8, columns.len);
+        const around = try self.aroundQuery(select, columns.len);
         const items = try self.arena.alloc(ast.ResultColumn, columns.len);
-        for (names, items, columns, 1..) |*name, *item, *column, place| {
-            name.* = try std.fmt.allocPrint(self.arena, "column{d}", .{place});
-            const value = try self.arena.create(Expr);
-            value.* = .{ .column_ref = .{ .prefix = alias, .name = name.* } };
-            const shown = if (!shown_columns.has(place - 1))
+        for (around.values, items, columns, 0..) |value, *item, *column, place| {
+            const shown = if (!shown_columns.has(place))
                 value
             else if (system_function.textFunction(column.type)) |function|
                 try self.callOf(function, value)
@@ -994,9 +1001,62 @@ const Shared = struct {
                 value;
             item.* = .{ .expr = .{ .value = shown, .alias = column.name } };
         }
+        return .{ .columns = items, .from = around.from, .with = select.with };
+    }
+
+    const Around = struct { from: *const ast.TableRef, values: []const *const Expr };
+
+    /// A query as a table in the FROM of another one, and the names of its columns there.
+    fn aroundQuery(
+        self: *Shared,
+        select: *const ast.SelectStmt,
+        count: usize,
+    ) Allocator.Error!Around {
+        const alias = "result";
+        const inner = try self.arena.create(ast.SelectStmt);
+        inner.* = select.*;
+        // Only the WITH of the statement itself can change rows.
+        inner.with = .{};
+        const names = try self.arena.alloc([]const u8, count);
+        const values = try self.arena.alloc(*const Expr, count);
+        for (names, values, 1..) |*name, *value, place| {
+            name.* = try std.fmt.allocPrint(self.arena, "column{d}", .{place});
+            const column = try self.arena.create(Expr);
+            column.* = .{ .column_ref = .{ .prefix = alias, .name = name.* } };
+            value.* = column;
+        }
         const from = try self.arena.create(ast.TableRef);
         from.* = .{ .subquery = .{ .select = inner, .alias = alias, .column_names = names } };
-        return .{ .columns = items, .from = from, .with = select.with };
+        return .{ .from = from, .values = values };
+    }
+
+    /// The query of an INSERT with the casts of a user around it, so that they change nothing in
+    /// it: its ORDER BY and DISTINCT are for the values that it had.
+    pub fn innerQuery(
+        self: *Shared,
+        from: *const ast.SelectStmt,
+        copy: *const ast.SelectStmt,
+    ) Shared.Error!*const ast.SelectStmt {
+        const functions = self.inserted.get(from) orelse return copy;
+        const around = try self.aroundQuery(copy, functions.len);
+        const items = try self.arena.alloc(ast.ResultColumn, functions.len);
+        for (around.values, items, functions) |value, *item, function| {
+            const changed_value = if (function) |name| try self.ownCastOf(value, name) else value;
+            item.* = .{ .expr = .{ .value = changed_value } };
+        }
+        const outer = try self.arena.create(ast.SelectStmt);
+        outer.* = .{ .columns = items, .from = around.from, .with = copy.with };
+        return outer;
+    }
+
+    /// A value behind the cast of a user. Without a function, its text goes on.
+    fn ownCastOf(
+        self: *Shared,
+        value: *const Expr,
+        function: []const u8,
+    ) Allocator.Error!*const Expr {
+        if (function.len > 0) return self.callOfOwn(function, value);
+        return self.castTo(value, .{ .data_type = .type_text });
     }
 
     fn rowWithNames(
@@ -1180,6 +1240,7 @@ const Shared = struct {
         const value = self.rows.get(from) orelse try self.callOfRow(from) orelse
             try self.rowWithStars(from) orelse
             try self.changed(from, try rewrite.children(self.arena, self, from));
+        if (self.own_casts.get(from)) |function| return self.ownCastOf(value, function);
         if (self.names.get(from)) |name| return self.callOf(name, value);
         if (self.row_names.get(from)) |places| return self.rowWithNames(value, places);
         if (self.name_lists.get(from)) |name| {
@@ -1195,12 +1256,21 @@ const Shared = struct {
 
     fn callOfRow(self: *Shared, from: *const Expr) Shared.Error!?*const Expr {
         const known = self.row_calls.get(from) orelse return null;
-        const name = overload.nameOf(known.name);
-        const call = try self.callOf(name, try self.expr(known.row));
-        if (name.len == known.name.len) return call;
+        return try self.callOfOwn(known.name, try self.expr(known.row));
+    }
+
+    /// A call of a function of a user, by its name in the catalog.
+    fn callOfOwn(
+        self: *Shared,
+        full: []const u8,
+        argument: *const Expr,
+    ) Allocator.Error!*const Expr {
+        const name = overload.nameOf(full);
+        const call = try self.callOf(name, argument);
+        if (name.len == full.len) return call;
         const own = try self.arena.create(Expr);
         own.* = call.*;
-        own.function_call.overload = .{ .one = known.name };
+        own.function_call.overload = .{ .one = full };
         return own;
     }
 
@@ -1828,10 +1898,21 @@ const Typing = struct {
                 try self.noteInserted(columns, insert.columns, i, item.expr.value);
             }
             const given = try self.query(stmt, &self.outer);
-            for (given, 0..) |*column, i| {
+            const functions = try self.arena.allocator().alloc(?[]const u8, given.len);
+            for (given, functions, 0..) |*column, *function, i| {
                 const target = insertedColumn(columns, insert.columns, i);
+                function.* = null;
+                if (try self.ownCast(column.type, target.type, .assignment)) |found| {
+                    function.* = try self.noteCast(column.type, found);
+                    continue;
+                }
                 if (column.type.isOtherOwn(target.type)) return wrongColumn(column.type, target);
             }
+            for (functions) |function| if (function != null) {
+                const shared = self.shared orelse break;
+                try shared.inserted.put(shared.arena, stmt, functions);
+                break;
+            };
             for (stmt.columns, 0..) |item, i| {
                 if (item != .expr) break; // The place of those behind a star is not known here.
                 const target = insertedColumn(columns, insert.columns, i);
@@ -3128,11 +3209,52 @@ const Typing = struct {
     /// A value of the type `own` goes into a column of another one, which takes a text as it is.
     fn put(self: *Typing, expr: *const Expr, own: Target, filled: Filled) Error!void {
         const column = filled.type;
+        if (try self.ownCast(own, column, .assignment)) |found| {
+            return self.useCast(expr, own, found);
+        }
         if (own.isOtherOwn(column)) return wrongColumn(own, filled);
         try self.checkLabel(expr, column);
         try self.noteMoment(expr, column);
         self.giveParameter(expr, column);
         try self.putNames(expr, own, column);
+    }
+
+    /// The cast that a user has made from one type to another, if it is for such a place.
+    fn ownCast(
+        self: *Typing,
+        from: Target,
+        to: Target,
+        place: enum { explicit, assignment },
+    ) Error!?*const own_cast.Cast {
+        if (!isTyped(from) or !isTyped(to)) return null;
+        // As in PostgreSQL, nothing uses the cast of a domain.
+        const source, const target = .{ from.withoutDomain(), to.withoutDomain() };
+        const arena = self.arena.allocator();
+        const found = own_cast.find(self.source.catalog, arena, source, target) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else null;
+        const own = found orelse return null;
+        return if (place == .explicit or own.context != .explicit) own else null;
+    }
+
+    fn useCast(
+        self: *Typing,
+        expr: *const Expr,
+        from: Target,
+        own: *const own_cast.Cast,
+    ) Error!void {
+        const function = try self.noteCast(from, own) orelse return;
+        const shared = self.shared orelse return;
+        try shared.own_casts.put(shared.arena, expr, function);
+    }
+
+    /// The function of a cast that the statement needs, which is empty if the text of the value is
+    /// enough. Null if the value is a text already.
+    fn noteCast(self: *Typing, from: Target, own: *const own_cast.Cast) Error!?[]const u8 {
+        if (self.source.uses) |uses| try uses.casts.append(self.arena.allocator(), own);
+        const function = own.function;
+        if (function.len == 0) return if (from.column_type == .text) null else function;
+        if (self.source.reads) |reads| try reads.functions.put(reads.arena, function, {});
+        return function;
     }
 
     /// The names of objects that a column gets, or the texts that are such names for it.
@@ -3849,9 +3971,13 @@ const Typing = struct {
             .cast => |conversion| {
                 const target: Target = .fromAst(conversion.target_type, conversion.modifier);
                 const own = try self.typeOf(conversion.expr, scope);
+                if (try self.ownCast(own, target, .explicit)) |found| {
+                    try self.useCast(conversion.expr, own, found);
+                    return target;
+                }
                 const is_there = range_function.canCast(own, target) and
                     bits_function.canCast(own, target);
-                if (own.isOtherOwn(target) or !is_there) {
+                if (own.isOtherOwn(target) or own.isNoEnumOf(target) or !is_there) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
                     const to: TypeName = .{ .target = target };
@@ -4797,11 +4923,11 @@ const Typing = struct {
                 .element => withoutLimits(elementOf(known)),
                 else => untyped,
             };
+            // There are no arrays of arrays.
+            if (argument == .element and arg_type.column_type == .array) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
+            }
             if (isTyped(known) and isTyped(beside)) {
-                // There are no arrays of arrays.
-                if (argument == .element and arg_type.column_type == .array) {
-                    return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
-                }
                 self.giveParameter(arg, beside);
                 const has_names = beside.objectType() != null;
                 if (has_names) if (self.shared) |shared| try shared.addText(arg, beside);

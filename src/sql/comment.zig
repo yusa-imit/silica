@@ -13,6 +13,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const enum_type = @import("enum_type.zig");
 const extension = @import("extension.zig");
+const own_cast = @import("own_cast.zig");
 const relation = @import("relation.zig");
 const routine = @import("routine.zig");
 const schema = @import("schema.zig");
@@ -44,6 +45,7 @@ pub fn execute(
             _ = try extension.named(db, name);
             break :described .{ .kind = .extension, .name = name };
         },
+        .cast => .{ .kind = .cast, .name = try own_cast.commented(db, arena, stmt) },
         .constraint => described: {
             const table = try db.openTable(owner);
             defer table.deinit(db.allocator);

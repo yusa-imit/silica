@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [The Shell](docs/GETTING_STARTED.md#the-shell).
 - **Ctrl+C stops the statement that runs in the shell**, or the file that `.read` runs. It ended the shell, and undid
   the open transaction with it.
+- **`CREATE CAST` and `DROP CAST`**: a function, or the text of the value, makes a value of your enum or composite type
+  one of another type, where the statement says `CAST`, or also where a column gets the value. `pg_cast`, `\dC` and
+  `pg_dump` show the casts. See [CREATE CAST](docs/SQL_REFERENCE.md#create-cast).
 - **An archive of the database, to go back to any moment** (point-in-time recovery): `silica server --archive DIR`
   writes there every second what has changed, and `silica restore DIR before.db --until '2027-01-31 09:29:00'` makes a
   database out of it as it was before a wrong `DELETE`, while the server goes on. See

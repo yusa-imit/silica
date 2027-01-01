@@ -14,7 +14,7 @@ const Format = enum(i16) { text, binary };
 const Column = struct { type_oid: i32 };
 
 /// A value in the binary format.
-const Sent = struct { type_oid: i32, bytes: []const u8 };
+const Sent = struct { type_oid: i32, bytes: []const u8, sql: []const u8 };
 
 /// So many values of the answers go back to the server.
 const sent_max = 200;
@@ -85,7 +85,8 @@ pub const Driver = struct {
         if (format == .binary) for (first.columns, first.values) |column, value| {
             const bytes = value orelse continue;
             if (self.sent.items.len == sent_max) break;
-            try self.sent.append(self.arena, .{ .type_oid = column.type_oid, .bytes = bytes });
+            const sent: Sent = .{ .type_oid = column.type_oid, .bytes = bytes, .sql = sql };
+            try self.sent.append(self.arena, sent);
         };
     }
 
@@ -136,7 +137,10 @@ pub const Driver = struct {
 
     /// Sends the values back, and some tables through COPY. The settings are the usual ones by then.
     pub fn finish(self: *Driver, tables: []const []const u8) !void {
-        for (self.sent.items) |*sent| try self.checkValue(sent.type_oid, sent.bytes);
+        for (self.sent.items) |*sent| {
+            errdefer std.debug.print("the value is from: {s}\n", .{sent.sql});
+            try self.checkValue(sent.type_oid, sent.bytes);
+        }
         for (tables) |name| try self.copyTable(name);
     }
 

@@ -131,6 +131,14 @@ pub const Target = struct {
         return !std.mem.eql(u8, left.name, right.name);
     }
 
+    /// Whether one is an enum, and the other a type that has no way to or from it. A text has one.
+    pub fn isNoEnumOf(a: Target, b: Target) bool {
+        const is_enum = a.modifier.enumeration != null;
+        if (is_enum == (b.modifier.enumeration != null)) return false;
+        const other = if (is_enum) b else a;
+        return other.innerType() != .untyped and !other.isText();
+    }
+
     /// As `isOtherEnum`, also for the types of rows. These can be compared all the same.
     pub fn isOtherOwn(a: Target, b: Target) bool {
         if (a.rangeKind()) |kind| if (b.rangeKind()) |other| return kind != other;

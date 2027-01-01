@@ -26,6 +26,7 @@ const function_list = @import("function_list.zig");
 const index_rule = @import("index_rule.zig");
 const IndexInfo = catalog.IndexInfo;
 const Network = @import("network.zig").Network;
+const own_cast = @import("own_cast.zig");
 const partition = @import("partition.zig");
 const partition_alter = @import("partition_alter.zig");
 const partition_system = @import("partition_system.zig");
@@ -127,10 +128,20 @@ const Rows = struct {
                 const own = &(function.info.aggregate orelse continue);
                 try self.addAggregate(function.number, function.info, own);
             },
+            .pg_cast => for (try own_cast.all(&self.snapshot.catalog, self.arena)) |own| {
+                const entry = try own_cast.entryName(self.arena, own.source, own.target);
+                try self.add(.pg_cast, .{
+                    .oid = try self.snapshot.numberFor("cast", entry, ""),
+                    .castsource = self.snapshot.typeNumber(own.source),
+                    .casttarget = self.snapshot.typeNumber(own.target),
+                    .castfunc = self.functionNumber(own.function, ""),
+                    .castcontext = try self.arena.dupe(u8, &.{@backingInt(own.context)}),
+                    .castmethod = try self.arena.dupe(u8, &.{@backingInt(own.method)}),
+                });
+            },
             // There are no such objects here.
             .pg_amop,
             .pg_amproc,
-            .pg_cast,
             .pg_conversion,
             .pg_event_trigger,
             .pg_parameter_acl,
@@ -1153,6 +1164,7 @@ const Rows = struct {
             .trigger => .{ .pg_trigger, try snapshot.numberFor("trigger", owner, name) },
             .policy => .{ .pg_policy, try snapshot.numberFor("policy", owner, name) },
             .schema => .{ .pg_namespace, snapshot.findSchema(name) orelse return null },
+            .cast => .{ .pg_cast, try snapshot.numberFor("cast", name, "") },
             .extension => .{
                 .pg_extension,
                 try self.numberOfExtension(extension_mod.find(name) orelse return null),

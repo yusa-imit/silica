@@ -15,6 +15,7 @@ const extension = @import("extension.zig");
 const overload = @import("overload.zig");
 const own_setting = @import("own_setting.zig");
 const own_aggregate = @import("own_aggregate.zig");
+const own_cast = @import("own_cast.zig");
 const Parser = @import("parser.zig").Parser;
 const plpgsql = @import("plpgsql.zig");
 const routine = @import("routine.zig");
@@ -131,6 +132,7 @@ fn rename(
         }
         own.storeFunction(&changed) catch |err| return Database.catalogError(err);
     }
+    try own_cast.renameFunction(db, gpa, function.name, new_name);
     own.renameFunction(function, new_name) catch |err| return Database.catalogError(err);
     var renamed = function.*;
     renamed.name = new_name;

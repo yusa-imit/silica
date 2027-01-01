@@ -158,7 +158,17 @@ pub const SchemaProvider = struct {
             name: []const u8,
             event: ast.TriggerEvent,
         ) bool = never,
+        /// Whether a column of one type takes the values of another by a cast of a user.
+        hasCast: *const fn (ptr: *anyopaque, from: Target, to: Target) bool = noCast,
     };
+
+    fn noCast(_: *anyopaque, _: Target, _: Target) bool {
+        return false;
+    }
+
+    pub fn hasCast(self: SchemaProvider, from: Target, to: Target) bool {
+        return self.vtable.hasCast(self.ptr, from, to);
+    }
 
     fn never(_: *anyopaque, _: []const u8, _: ast.TriggerEvent) bool {
         return false;
@@ -812,7 +822,7 @@ pub const Analyzer = struct {
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view, .drop_materialized_view, .refresh => {},
-            .schema, .extension, .create_type, .alter_type => {},
+            .schema, .extension, .cast, .create_type, .alter_type => {},
             .drop_type => {},
             .create_domain => {},
             .alter_domain, .drop_domain, .do_block => {},
@@ -1676,6 +1686,7 @@ pub const Analyzer = struct {
         else
             Target.ofColumn(column);
         if (is_text or cast.isAssignable(from, wanted)) return;
+        if (self.schema.hasCast(from, wanted)) return;
         const wanted_name: TypeName = .{ .target = wanted };
         const own_name: TypeName = .{ .target = from };
         const part = rewrite.nameIn(value) orelse column.name;
