@@ -538,6 +538,27 @@ test "machine: a database has every commit after a power cut" {
     }
 }
 
+test "machine: a database that was being made when the power went can be opened" {
+    testing.log_level = .err;
+    for (1..40) |changes| {
+        for (0..6) |round| {
+            errdefer std.log.err("cut after {d} changes, round {d}", .{ changes, round });
+            var fixture: TestMachine = try .init(changes * 100 + round);
+            defer fixture.deinit();
+            const machine = fixture.machine;
+            machine.cutPowerAfter(@intCast(changes));
+            if (Database.open(machine.io(), testing.allocator, "data.db", .{})) |opened| {
+                var db = opened;
+                db.close();
+            } else |err| if (!machine.isOff()) return err;
+            try machine.restart();
+            var db = try Database.open(machine.io(), testing.allocator, "data.db", .{});
+            defer db.close();
+            try run(&db, "CREATE TABLE t (a INTEGER)");
+        }
+    }
+}
+
 fn fill(io: Io, known: *i64) !void {
     var db = try Database.open(io, testing.allocator, "data.db", .{ .page_size = 512 });
     defer db.close();
