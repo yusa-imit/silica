@@ -311,6 +311,9 @@ pub fn main(init: std.process.Init) !void {
     defer input.close();
     var input_buf = std.ArrayListUnmanaged(u8).empty;
     defer input_buf.deinit(allocator);
+    // The dot-commands, since the settings below keep parts of them.
+    var commands: std.heap.ArenaAllocator = .init(allocator);
+    defer commands.deinit();
 
     var is_continuation = false;
     var show_timer = is_interactive; // Default: show query execution time to somebody who types
@@ -355,12 +358,14 @@ pub fn main(init: std.process.Init) !void {
         // Handle dot-commands (only on first line, not continuation)
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
         if (!is_continuation and trimmed.len > 0 and trimmed[0] == '.') {
+            // The line is only there until the next one.
+            const command = commands.allocator().dupe(u8, trimmed) catch continue;
             const result = handleDotCommand(
                 io,
                 allocator,
                 &db,
                 db_path,
-                trimmed,
+                command,
                 &mode,
                 &show_timer,
                 &show_headers,

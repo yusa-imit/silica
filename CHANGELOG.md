@@ -530,6 +530,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - A session that waited for an advisory lock while the one that had it waited to change something got no error until
   `lock_timeout`, and without that none at all. One of them gets the error 40P01 now.
+- **`.separator`, `.nullvalue` and `.prompt` of the shell set something else than was asked**: the texts changed with the
+  next line, so that a CSV file had a wrong character between its fields.
 - **The `WHEN` of a trigger took a list, a range or a `tsvector` of the row for a text.** `NEW.tags @> '{new}'` was the
   error "invalid input syntax for type json", which stopped the INSERT, and `NEW.words @@ '!old'` could be wrong.
 - `DROP EXTENSION ... CASCADE` and `DROP TYPE ... CASCADE` counted an index with an expression and a condition twice, and
