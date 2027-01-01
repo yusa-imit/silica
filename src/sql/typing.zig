@@ -2249,7 +2249,7 @@ const Typing = struct {
         const first = try with_query.withoutStep(arena, select);
         const columns = try self.query(&first, outer);
         var inner = cte.*;
-        inner.cycle = null;
+        inner.trail = .{};
         const own = try self.cteColumns(&inner, columns);
         try self.ctes.append(arena, .{ .name = cte.name, .columns = own });
         const both = try self.query(select, outer);
@@ -2276,25 +2276,23 @@ const Typing = struct {
         own: []const Column,
     ) Error![]const Column {
         const arena = self.arena.allocator();
-        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
-        const columns = try arena.alloc(Column, own.len + cycle_count);
+        var buffer: [3]ast.Trail.Column = undefined; // SAFETY: `columns` writes those it gives.
+        const added = cte.trail.columns(&buffer);
+        const columns = try arena.alloc(Column, own.len + added.len);
         for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
             .table = cte.name,
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
             .type = column.type,
         };
-        if (cte.cycle) |cycle| {
-            columns[own.len] = .{
-                .table = cte.name,
-                .name = cycle.cycle_column,
-                .type = try self.typeOf(cycle.cycle_value, &.{}),
-            };
-            if (cycle.path_column) |path| columns[own.len + 1] = .{
-                .table = cte.name,
-                .name = path,
-                .type = arrayOf(plain(.text)),
-            };
-        }
+        for (columns[own.len..], added) |*to, column| to.* = .{
+            .table = cte.name,
+            .name = column.name,
+            .type = switch (column.kind) {
+                .mark => try self.typeOf(cte.trail.cycle.?.cycle_value, &.{}),
+                .rows => arrayOf(plain(.record)),
+                .depth => plain(.record),
+            },
+        };
         return columns;
     }
 

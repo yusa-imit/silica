@@ -122,7 +122,7 @@ pub fn planQuery(
     try sides.append(arena, try SelectPlan.plan(planner, stmt, false));
     if (recursive) |cte| {
         var inner = cte.*;
-        inner.cycle = null; // Its columns are there once the recursion is over.
+        inner.trail = .{}; // Its columns are there once the recursion is over.
         try planner.addCte(&inner, sides.items[0]);
     }
     var next = stmt.set_operation;

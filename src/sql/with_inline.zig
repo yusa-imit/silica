@@ -58,7 +58,7 @@ fn readersOf(
     later: []const ast.CteDefinition,
     rest: *const ast.SelectStmt,
 ) ?usize {
-    if (cte.is_materialized == true or cte.cycle != null) return null;
+    if (cte.is_materialized == true or !cte.trail.isEmpty()) return null;
     const query = cte.body.select;
     if (query.locking_clauses.len > 0 or with_query.readsItself(cte)) return null;
     if (canChange(query)) return null;

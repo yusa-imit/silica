@@ -913,7 +913,7 @@ pub const Analyzer = struct {
         // Its first SELECT gives the columns. The ones after it read them.
         if (recursive_cte) |cte| {
             var inner = cte.*;
-            inner.cycle = null; // Its columns are there once the recursion is over.
+            inner.trail = .{}; // Its columns are there once the recursion is over.
             self.addCte(&inner, columns);
         }
 
@@ -1985,8 +1985,8 @@ pub const Analyzer = struct {
                 const format = "WITH query \"{s}\": {s}";
                 self.addErrorAt(cte.name, .invalid_expression, format, .{ cte.name, text });
             };
-            if (cte.cycle != null and !reads_itself) {
-                self.addError(.invalid_expression, "CYCLE needs a query that reads itself", .{});
+            if (!cte.trail.isEmpty() and !reads_itself) {
+                self.addError(.invalid_expression, "WITH query is not recursive", .{});
             }
             break :columns switch (cte.body) {
                 .select => |select| self.analyzeQuery(select, if (reads_itself) cte else null),
@@ -2021,46 +2021,69 @@ pub const Analyzer = struct {
             const args = .{ cte.name, columns.len, cte.column_names.len };
             self.addErrorAt(cte.name, .too_many_names, text, args);
         }
-        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
+        var buffer: [3]ast.Trail.Column = undefined; // SAFETY: `columns` writes those it gives.
+        const added_columns = cte.trail.columns(&buffer);
         const has_rows = cte.body != .change or cte.body.change.returning() != null;
-        const result = arena.alloc(ColumnInfo, columns.len + cycle_count) catch return;
+        const result = arena.alloc(ColumnInfo, columns.len + added_columns.len) catch return;
         for (result[0..columns.len], columns, 0..) |*to, column, i| to.* = .{
             .name = if (i < cte.column_names.len) cte.column_names[i] else column.name,
             .column_type = column.column_type,
             .modifier = column.modifier,
             .flags = .{},
         };
-        if (cte.cycle) |cycle| {
-            self.checkCycle(cte, &cycle, result[0..columns.len]);
-            result[columns.len] = .{
-                .name = cycle.cycle_column,
-                .column_type = .untyped,
-                .flags = .{},
-            };
-            if (cycle.path_column) |path| {
-                result[columns.len + 1] = .{ .name = path, .column_type = .array, .flags = .{} };
-            }
-        }
+        self.checkTrail(&cte.trail, result[0..columns.len]);
+        for (result[columns.len..], added_columns) |*to, column| to.* = .{
+            .name = column.name,
+            .column_type = switch (column.kind) {
+                .mark => .untyped,
+                .rows => .array,
+                .depth => .record,
+            },
+            .flags = .{},
+        };
         const added: Cte = .{ .name = cte.name, .columns = result, .has_rows = has_rows };
         self.ctes.append(self.allocator, added) catch self.noteOutOfMemory();
     }
 
-    fn checkCycle(
+    /// The columns that SEARCH and CYCLE read are there, and those that they make are new.
+    fn checkTrail(self: *Analyzer, trail: *const ast.Trail, columns: []const ColumnInfo) void {
+        if (trail.search) |search| self.checkTrailColumns("search", search.columns, columns);
+        if (trail.cycle) |cycle| self.checkTrailColumns("cycle", cycle.columns, columns);
+        const cycle: ?*const ast.CycleClause = if (trail.cycle) |*own| own else null;
+        const made = [_]struct { ?[]const u8, []const u8 }{
+            .{ if (trail.search) |search| search.column else null, "search sequence column name" },
+            .{ if (cycle) |own| own.cycle_column else null, "cycle mark column name" },
+            .{ if (cycle) |own| own.path_column else null, "cycle path column name" },
+        };
+        for (made, 1..) |own, next| {
+            const name = own[0] orelse continue;
+            if (hasColumn(columns, name)) {
+                const text = "{s} \"{s}\" already used in WITH query column list";
+                self.addErrorAt(name, .invalid_expression, text, .{ own[1], name });
+            }
+            for (made[next..]) |other| {
+                if (!std.mem.eql(u8, name, other[0] orelse continue)) continue;
+                const text = "{s} and {s} are the same";
+                self.addErrorAt(name, .invalid_expression, text, .{ own[1], other[1] });
+            }
+        }
+    }
+
+    fn checkTrailColumns(
         self: *Analyzer,
-        cte: *const ast.CteDefinition,
-        cycle: *const ast.CycleClause,
+        comptime clause: []const u8,
+        names: []const []const u8,
         columns: []const ColumnInfo,
     ) void {
-        for (cycle.columns) |name| {
-            if (hasColumn(columns, name)) continue;
-            const text = "WITH query \"{s}\" has no column \"{s}\" for CYCLE";
-            self.addErrorAt(name, .column_not_found, text, .{ cte.name, name });
-        }
-        for ([_]?[]const u8{ cycle.cycle_column, cycle.path_column }) |new| {
-            const name = new orelse continue;
-            if (!hasColumn(columns, name)) continue;
-            const text = "WITH query \"{s}\" has a column \"{s}\" already";
-            self.addErrorAt(name, .duplicate_column, text, .{ cte.name, name });
+        for (names, 0..) |name, i| {
+            if (!hasColumn(columns, name)) {
+                const text = clause ++ " column \"{s}\" not in WITH query column list";
+                self.addErrorAt(name, .invalid_expression, text, .{name});
+            }
+            for (names[0..i]) |before| if (std.mem.eql(u8, before, name)) {
+                const text = clause ++ " column \"{s}\" specified more than once";
+                self.addErrorAt(name, .duplicate_column, text, .{name});
+            };
         }
     }
 

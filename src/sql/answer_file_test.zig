@@ -1036,3 +1036,7 @@ test "amounts of money have the answers of PostgreSQL" {
 test "points have the answers of PostgreSQL" {
     try expectAnswers("point");
 }
+
+test "SEARCH and CYCLE show the way to a row" {
+    try expectAnswers("recursion_trail");
+}

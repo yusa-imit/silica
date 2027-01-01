@@ -575,7 +575,7 @@ pub const CtePlan = struct {
     /// True if this CTE is recursive (WITH RECURSIVE and self-referencing).
     recursive: bool = false,
     /// Optional CYCLE clause for cycle detection (SQL:1999).
-    cycle: ?ast.CycleClause = null,
+    trail: ast.Trail = .{},
 };
 
 /// About how many rows a table had when somebody made a plan for it.
@@ -804,7 +804,7 @@ pub const Planner = struct {
                         .column_names = cte.column_names,
                         .locking_clauses = query.locking_clauses,
                         .recursive = is_recursive,
-                        .cycle = cte.cycle,
+                        .trail = cte.trail,
                     };
                 },
                 .change => |change| plan: {
@@ -836,17 +836,20 @@ pub const Planner = struct {
     ) PlanError!void {
         const alloc = self.arena.allocator();
         const own = try planColumns(alloc, node);
-        const cycle_count = if (cte.cycle) |cycle| cycle.columnCount() else 0;
-        const columns = try alloc.alloc(ColumnRef, own.len + cycle_count);
+        var buffer: [3]ast.Trail.Column = undefined; // SAFETY: `columns` writes those it gives.
+        const added = cte.trail.columns(&buffer);
+        const columns = try alloc.alloc(ColumnRef, own.len + added.len);
         for (columns[0..own.len], own, 0..) |*to, column, i| to.* = .{
             .table = cte.name,
             .column = if (i < cte.column_names.len) cte.column_names[i] else column.column,
             .col_type = column.col_type,
         };
-        if (cte.cycle) |cycle| {
-            columns[own.len] = .{ .table = cte.name, .column = cycle.cycle_column };
-            if (cycle.path_column) |path| {
-                columns[own.len + 1] = .{ .table = cte.name, .column = path, .col_type = .array };
+        for (columns[own.len..], added) |*to, column| {
+            to.* = .{ .table = cte.name, .column = column.name };
+            switch (column.kind) {
+                .mark => {},
+                .rows => to.col_type = .array,
+                .depth => to.col_type = .record,
             }
         }
         try self.ctes.append(alloc, .{ .name = cte.name, .columns = columns });

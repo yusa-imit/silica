@@ -850,10 +850,49 @@ pub const CycleClause = struct {
     no_cycle_value: *const Expr,
     /// The column of USING, with the rows on the way.
     path_column: ?[]const u8 = null,
+};
 
-    /// How many columns the clause adds to those of the query.
-    pub fn columnCount(clause: CycleClause) usize {
-        return if (clause.path_column == null) 1 else 2;
+/// SEARCH of a WITH query that reads itself: a column with the order of the rows.
+pub const SearchClause = struct {
+    columns: []const []const u8,
+    /// First all rows of a depth, and not first the rows that come from a row.
+    is_breadth_first: bool,
+    /// The name of the new column.
+    column: []const u8,
+};
+
+/// What a WITH query shows of the way to each of its rows.
+pub const Trail = struct {
+    search: ?SearchClause = null,
+    cycle: ?CycleClause = null,
+
+    pub const Column = struct {
+        name: []const u8,
+        kind: enum {
+            /// The rows on the way, from the first one on.
+            rows,
+            /// The depth and the columns of the row itself.
+            depth,
+            /// Whether the row has come again.
+            mark,
+        },
+    };
+
+    pub fn isEmpty(trail: *const Trail) bool {
+        return trail.search == null and trail.cycle == null;
+    }
+
+    /// The columns behind those of the query.
+    pub fn columns(trail: *const Trail, buffer: *[3]Column) []const Column {
+        var list: std.ArrayList(Column) = .initBuffer(buffer);
+        if (trail.search) |search| list.appendAssumeCapacity(.{
+            .name = search.column,
+            .kind = if (search.is_breadth_first) .depth else .rows,
+        });
+        const cycle = trail.cycle orelse return list.items;
+        list.appendAssumeCapacity(.{ .name = cycle.cycle_column, .kind = .mark });
+        if (cycle.path_column) |name| list.appendAssumeCapacity(.{ .name = name, .kind = .rows });
+        return list.items;
     }
 };
 
@@ -875,8 +914,8 @@ pub const CteDefinition = struct {
     body: Body,
     /// Optional explicit column names for the CTE
     column_names: []const []const u8 = &.{},
-    /// Optional CYCLE clause for cycle detection in recursive CTEs
-    cycle: ?CycleClause = null,
+    /// What SEARCH and CYCLE behind a query that reads itself say.
+    trail: Trail = .{},
     /// What AS [NOT] MATERIALIZED says, or null without it.
     is_materialized: ?bool = null,
 
