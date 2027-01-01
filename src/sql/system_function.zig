@@ -322,6 +322,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         3,
         boolean,
     ) },
+    .{ "pg_blocking_pids", changing(blockers, &.{integer}, 1, .{
+        .column_type = .array,
+        .modifier = .{ .element = .integer, .precision = 4 },
+    }) },
     .{ "pg_conf_load_time", stable(usage_rows.startTime, &.{}, 0, moment) },
     .{ "pg_conversion_is_visible", visible() },
     .{ "pg_current_wal_flush_lsn", changing(replication_rows.current, &.{}, 0, log_place_type) },
@@ -684,6 +688,15 @@ pub fn refuse(
 
 // ── Other sessions ───────────────────
 
+/// `pg_blocking_pids(pid)`
+fn blockers(db: *Database, arena: Allocator, arguments: []const Value) EvalError!Value {
+    const number = std.math.cast(u32, arguments[0].integer) orelse return .{ .array = &.{} };
+    const numbers = try db.storage.advisory_locks.blockersOf(db.io, arena, number);
+    const values = try arena.alloc(Value, numbers.len);
+    for (values, numbers) |*value, own| value.* = .{ .integer = own };
+    return .{ .array = values };
+}
+
 /// pg_cancel_backend and pg_terminate_backend.
 fn ask(
     db: *Database,
@@ -842,7 +855,10 @@ fn useAdvisoryLock(
 fn advisoryError(db: *Database, err: advisory_lock.Error) EvalError {
     switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.DeadlockDetected => return error.DeadlockDetected,
+        error.DeadlockDetected => {
+            db.storage.usage.noteDeadlock(db.io);
+            return error.DeadlockDetected;
+        },
         error.Timeout => {
             try interrupt.look(); // It can be the time of the statement.
             const message = "another session has the advisory lock";

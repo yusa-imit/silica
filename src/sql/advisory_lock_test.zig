@@ -138,10 +138,13 @@ test "pg_locks has the advisory locks of all sessions" {
         "4294967295|4294967295|1|ExclusiveLock|t|f";
     try a.expect(list, locks);
     try a.run("BEGIN");
-    // That is a lock on the whole database, as an INSERT has it, and not on the row.
+    // That is the turn to write in the whole database, as an INSERT has it, and not on the row.
     try a.expect("SELECT id FROM t FOR UPDATE", "7");
-    try a.expect("SELECT count(*) FROM pg_catalog.pg_locks WHERE locktype <> 'advisory'", "0");
+    const others = "SELECT locktype, mode, granted, relation IS NULL FROM pg_catalog.pg_locks " ++
+        "WHERE locktype <> 'advisory'";
+    try b.expect(others, "transactionid|ExclusiveLock|t|t");
     try a.run("COMMIT");
+    try b.expect(others, "");
 }
 
 test "the hash of a name for an advisory lock" {

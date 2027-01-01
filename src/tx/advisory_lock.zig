@@ -170,7 +170,25 @@ pub const Locks = struct {
         while (sessions.next()) |session| {
             const doing = try all.addOne(gpa);
             doing.* = .{ .session = session.number, .facts = session.activity.read(io) };
-            if (session.wait != null) doing.facts.wait = .advisory_lock;
+            if (session.wait) |*wait| {
+                doing.facts.wait = .advisory_lock;
+                doing.facts.wait_began_at = wait.began_at;
+            }
+        }
+        return all.toOwnedSlice(gpa);
+    }
+
+    /// The sessions that one waits for, as `pg_blocking_pids` gives them. The caller owns the
+    /// result.
+    pub fn blockersOf(self: *Locks, io: Io, gpa: Allocator, number: u32) Allocator.Error![]u32 {
+        var all: std.ArrayList(u32) = .empty;
+        errdefer all.deinit(gpa);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const session = self.find(number) orelse return &.{};
+        var others = self.iterate();
+        while (others.next()) |other| {
+            if (other.blocks(io, session)) try all.append(gpa, other.number);
         }
         return all.toOwnedSlice(gpa);
     }
@@ -245,7 +263,7 @@ pub const Session = struct {
     };
 
     const Taken = struct { key: Key, mode: Mode };
-    const Wait = struct { key: Key, mode: Mode, turn: u64 };
+    const Wait = struct { key: Key, mode: Mode, turn: u64, began_at: i64 };
 
     const Held = struct {
         /// How often the session has it.
@@ -357,13 +375,14 @@ pub const Session = struct {
         const locks = self.locks;
         locks.turn += 1;
         const turn = locks.turn;
-        self.wait = .{ .key = key, .mode = mode, .turn = turn };
+        const now = Io.Clock.real.now(io).toMicroseconds();
+        self.wait = .{ .key = key, .mode = mode, .turn = turn, .began_at = now };
         defer {
             self.wait = null;
             // Somebody may have waited only because this one came first.
             locks.changed.broadcast(io);
         }
-        if (self.closesCircle()) return error.DeadlockDetected;
+        if (self.closesCircle(io)) return error.DeadlockDetected;
         const deadline = timeout.toDeadline(io);
         while (!self.canHave(key, mode, turn)) {
             if (self.wish.load(.monotonic) != .none) return error.Stopped;
@@ -393,10 +412,13 @@ pub const Session = struct {
         return std.meta.eql(wait.key, key) and wait.mode.excludes(mode);
     }
 
-    /// Whether `other` waits for this session.
-    fn blocks(self: *const Session, other: *const Session) bool {
-        const wait = other.wait orelse return false;
+    /// Whether `other` waits for this session, for a lock or for its turn to change something.
+    fn blocks(self: *Session, io: Io, other: *Session) bool {
         if (self == other) return false;
+        const wait = other.wait orelse {
+            if (other.activity.read(io).wait != .turn) return false;
+            return self.activity.read(io).transaction != null;
+        };
         if (self.held.getPtr(wait.key)) |held| if (held.excludes(wait.mode)) return true;
         return !other.held.contains(wait.key) and
             self.standsBefore(wait.key, wait.mode, wait.turn);
@@ -404,7 +426,7 @@ pub const Session = struct {
 
     /// Whether one that this session waits for, or one that it waits for in turn, waits for this
     /// session. A circle can only come about when somebody begins to wait.
-    fn closesCircle(self: *Session) bool {
+    fn closesCircle(self: *Session, io: Io) bool {
         var all = self.locks.iterate();
         while (all.next()) |session| {
             session.is_reached = session == self;
@@ -418,11 +440,19 @@ pub const Session = struct {
             one.is_looked_at = true;
             var others = self.locks.iterate();
             while (others.next()) |other| {
-                if (!other.blocks(one)) continue;
+                if (!other.blocks(io, one)) continue;
                 if (other == self) return true;
                 other.is_reached = true;
             }
         }
+    }
+
+    /// The same for a session that has just begun to wait for its turn to change something.
+    pub fn waitsInCircle(self: *Session, io: Io) bool {
+        assert(self.wait == null);
+        self.locks.mutex.lockUncancelable(io);
+        defer self.locks.mutex.unlock(io);
+        return self.closesCircle(io);
     }
 
     /// Gives back a lock of the session once. Returns whether it had it.

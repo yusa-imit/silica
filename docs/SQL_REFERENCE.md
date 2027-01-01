@@ -1648,7 +1648,8 @@ so that two of them do not run at the same time. It keeps nobody from reading or
 - Behind each `lock` and `unlock` but the last one can be `_shared`. Several sessions can have a shared lock.
 - A session keeps a lock until it gives it back or ends, also after a ROLLBACK. If it has taken a lock twice, it has to
   give it back twice.
-- Sessions that wait for each other in a circle would wait forever, so the last one gets an error (40P01).
+- Sessions that wait for each other in a circle would wait forever, so the last one gets an error (40P01), also if one
+  of them has the lock and another one changes something.
   [`lock_timeout`](CONFIGURATION.md#settings-with-an-effect) limits the time.
 - The locks are on the server that the client is connected to. Of [three servers](THREE_SERVERS.md), only the one that
   leads has them. When another one leads, they are gone, together with the connections.
@@ -1716,6 +1717,7 @@ changed stays. The session goes on.
 |---|---|
 | `pg_cancel_backend(pid)` | Stops the statement of a session. FALSE and a warning if there is no such session |
 | `pg_terminate_backend(pid [, timeout])` | Ends a session. Its open transaction is taken back. With a number of milliseconds, waits so long for the end, and says whether it has come |
+| `pg_blocking_pids(pid)` | The sessions that a session waits for, as an array: for a lock, or to change something |
 | `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)` | Do nothing for a time |
 
 - `pid` is the number that `pg_backend_pid()` gives in that session.
@@ -4377,7 +4379,7 @@ sees its own changes there.
 | `pg_stats` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out |
 | `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_archiver`, `pg_stat_bgwriter` | What statements have read and changed, see the [Operations Guide](OPERATIONS_GUIDE.md#4-what-is-used) |
 | `pg_stat_replication`, `pg_stat_wal_receiver` | The servers of a group, see [Three Servers](THREE_SERVERS.md#watching-the-servers) |
-| `pg_locks` | The [advisory locks](#advisory-locks) of all sessions |
+| `pg_locks` | Who changes something and who waits for that, and the [advisory locks](#advisory-locks) |
 
 Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its
 name, so it is another one after a RENAME. The built-in functions have the numbers of PostgreSQL in `pg_proc`, a line

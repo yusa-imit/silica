@@ -80,3 +80,110 @@ test "the name of the program, and the end of a session" {
     try a.expect(names, "");
     try a.expect("SELECT count(*) FROM pg_stat_activity", "1");
 }
+
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+
+/// `watcher` waits until another session does.
+fn awaitWait(watcher: *Session) !void {
+    for (0..5000) |_| {
+        const count = try watcher.answerOf("SELECT count(*) FROM pg_locks WHERE NOT granted");
+        defer gpa.free(count);
+        if (std.mem.eql(u8, count, "1")) return;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    return error.NobodyWaits;
+}
+
+/// After the one of the PostgreSQL wiki, which many tools have.
+const blocking_query =
+    \\SELECT w.pid = (SELECT max(pid) FROM pg_stat_activity), ws.query, hs.query,
+    \\    pg_blocking_pids(w.pid) = ARRAY[h.pid]
+    \\FROM pg_catalog.pg_locks w
+    \\JOIN pg_catalog.pg_stat_activity ws ON ws.pid = w.pid
+    \\JOIN pg_catalog.pg_locks h ON h.locktype = w.locktype
+    \\    AND h.database IS NOT DISTINCT FROM w.database
+    \\    AND h.relation IS NOT DISTINCT FROM w.relation
+    \\    AND h.virtualxid IS NOT DISTINCT FROM w.virtualxid
+    \\    AND h.transactionid IS NOT DISTINCT FROM w.transactionid
+    \\    AND h.classid IS NOT DISTINCT FROM w.classid
+    \\    AND h.objid IS NOT DISTINCT FROM w.objid
+    \\    AND h.objsubid IS NOT DISTINCT FROM w.objsubid AND h.pid <> w.pid
+    \\JOIN pg_catalog.pg_stat_activity hs ON hs.pid = h.pid
+    \\WHERE NOT w.granted AND h.granted
+;
+
+test "who waits for whom" {
+    var a: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 0), (2, 0)",
+    });
+    defer a.deinit();
+    var b: Session = .{ .db = try a.db.openSession(gpa, .{}) };
+    defer b.deinit();
+    var c: Session = .{ .db = try a.db.openSession(gpa, .{}) };
+    defer c.deinit();
+    const locks = "SELECT locktype, mode, granted, transactionid IS NULL, waitstart <= " ++
+        "clock_timestamp() FROM pg_locks ORDER BY granted";
+    const writers = "SELECT count(backend_xid) FROM pg_stat_activity";
+
+    try b.run("BEGIN");
+    try a.expect(writers, "0");
+    try b.run("UPDATE t SET n = 1 WHERE id = 1");
+    try a.expect(writers, "1");
+    try a.expect(locks, "transactionid|ExclusiveLock|t|f|NULL");
+    const change = "UPDATE t SET n = 2 WHERE id = 2";
+    var changing = try io.concurrent(Session.run, .{ &c, change });
+    try awaitWait(&a);
+    try a.expect(locks, "transactionid|ShareLock|f|f|t;transactionid|ExclusiveLock|t|f|NULL");
+    try a.expect(blocking_query, "t|" ++ change ++ "|UPDATE t SET n = 1 WHERE id = 1|t");
+    try b.run("COMMIT");
+    try changing.await(io);
+    try a.expect(writers, "0");
+    try a.expect("SELECT count(*) FROM pg_locks", "0");
+    try a.expect("SELECT pg_blocking_pids(pg_backend_pid()), pg_blocking_pids(-1)", "{}|{}");
+
+    // The same for an advisory lock
+    try b.expect("SELECT pg_advisory_lock(7)", "");
+    var locking = try io.concurrent(Session.expect, .{ &c, "SELECT pg_advisory_lock(7)", "" });
+    try awaitWait(&a);
+    const ask = "SELECT pg_advisory_lock(7)";
+    try a.expect(blocking_query, "t|" ++ ask ++ "|" ++ ask ++ "|t");
+    try b.expect("SELECT pg_advisory_unlock(7)", "t");
+    try locking.await(io);
+}
+
+test "a circle of an advisory lock and a change is an error at once" {
+    var a: Session = try .init(&.{
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)",
+        "INSERT INTO t VALUES (1, 0)",
+    });
+    defer a.deinit();
+    var b: Session = .{ .db = try a.db.openSession(gpa, .{}) };
+    defer b.deinit();
+    var c: Session = .{ .db = try a.db.openSession(gpa, .{}) };
+    defer c.deinit();
+    for ([_]*Session{ &b, &c }) |session| try session.run("SET lock_timeout = 0");
+    const change = "UPDATE t SET n = n + 1";
+    const lock = "SELECT pg_advisory_lock(7)";
+
+    // The one that wants to change something comes last
+    try b.expect(lock, "");
+    try c.run("BEGIN");
+    try c.run(change);
+    var locking = try io.concurrent(Session.expect, .{ &c, lock, "" });
+    try awaitWait(&a);
+    try b.expectError(error.DeadlockDetected, change);
+    try b.expect("SELECT pg_advisory_unlock(7)", "t");
+    try locking.await(io);
+
+    // The one that wants the lock does. It goes to `b` when the transaction has failed.
+    var changing = try io.concurrent(Session.run, .{ &b, change });
+    try awaitWait(&a);
+    try c.expect("SELECT pg_advisory_unlock(7)", "t");
+    try a.expect(lock, "");
+    try c.run("COMMIT");
+    try changing.await(io);
+    try a.expect("SELECT deadlocks FROM pg_stat_database", "1");
+    try a.expect("SELECT n FROM t", "2");
+}
