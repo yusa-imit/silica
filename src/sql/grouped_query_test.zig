@@ -1,5 +1,5 @@
-//! How often a query inside an expression runs. `testdata/grouped_queries.sql` and
-//! `testdata/probed_query.sql` have the answers.
+//! How often a query inside an expression runs. `testdata/grouped_queries.sql`,
+//! `testdata/exists_queries.sql` and `testdata/probed_query.sql` have the answers.
 
 const std = @import("std");
 const testing = std.testing;
@@ -106,4 +106,38 @@ test "an index looks for the values that EXISTS wants" {
     const search_count = session.db.index_scan_count;
     try testing.expectEqual(1, try countRuns(&session, sql, "2"));
     try testing.expectEqual(1, session.db.index_scan_count - search_count);
+}
+
+test "an EXISTS with other conditions on the row around it runs for all rows at once" {
+    var session: Session = try .init(&tables);
+    defer session.deinit();
+    const cases = [_][2][]const u8{
+        .{ "posts.id > people.id + 4000", "155" },
+        .{ "title < name AND posts.id % 2 = people.id % 2", "0" },
+        .{ "people.id > 1000", "1000" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        var buffer: [200]u8 = undefined;
+        const sql = try std.fmt.bufPrint(&buffer, "SELECT count(*) FILTER (WHERE EXISTS " ++
+            "(SELECT 1 FROM posts WHERE person = people.id AND {s})) FROM people", .{case[0]});
+        const count = try countRuns(&session, sql, case[1]);
+        try testing.expect(count >= 100 and count < 110);
+    }
+}
+
+test "an index finds the rows of an EXISTS if its groups are large" {
+    var session: Session = try .init(&(tables ++ .{
+        "CREATE TABLE visits (person INTEGER, day INTEGER)",
+        "INSERT INTO visits SELECT i % 2, i FROM generate_series(1, 5000) i",
+    }));
+    defer session.deinit();
+    const sql = "SELECT count(*) FILTER (WHERE EXISTS (SELECT 1 FROM visits " ++
+        "WHERE person = people.id % 2 AND day > people.id + 4000)) FROM people";
+    // The groups have 2500 rows each, and the table has more.
+    try testing.expectEqual(2, try countRuns(&session, sql, "998"));
+    try session.run("CREATE INDEX visits_day ON visits (person, day)");
+    // Once the conditions are true for no row of a group, a look at all of them takes longer.
+    const count = try countRuns(&session, sql, "998");
+    try testing.expect(count > 900);
 }

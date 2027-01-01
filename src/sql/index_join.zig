@@ -24,6 +24,7 @@ const TableInfo = @import("catalog.zig").TableInfo;
 const PlanNode = @import("planner.zig").PlanNode;
 const push_into = @import("push_into.zig");
 const rewrite = @import("rewrite.zig");
+const row_guess = @import("row_guess.zig");
 
 /// What the rows of a part of a query have to have in some columns. Rows without it are not wanted,
 /// but do no harm.
@@ -207,6 +208,10 @@ pub const JoinSide = struct {
     /// About how many rows can be found in all before it is better to read the whole side.
     row_count_max: f64,
     row_count: f64 = 0,
+    /// About how many rows the other side has, or null if nobody knows or if not all are needed.
+    other_count: ?f64 = null,
+    /// For how many of them this one was asked.
+    asked_count: f64 = 0,
     /// What the operators around the join want of the rows of this side.
     outer_hint: ?*Hint,
     hint: Hint = .{ .listed = &.{} },
@@ -214,6 +219,9 @@ pub const JoinSide = struct {
     own_ops: ?*OperatorChain = null,
     /// What EXPLAIN shows of them.
     explained: ?*explain.Found = null,
+
+    /// Guesses are wrong by this factor at times.
+    const guess_margin = 4;
 
     pub fn find(context: *anyopaque, listed: []const ListedColumn) ExecError!?RowIterator {
         const self: *JoinSide = @ptrCast(@alignCast(context));
@@ -233,9 +241,20 @@ pub const JoinSide = struct {
         const rows = self.db.buildIterator(self.node, ops) catch |err|
             return Database.subqueryError(err);
         self.row_count += self.hint.row_count;
-        if (self.hint.is_used and self.row_count <= self.row_count_max) return rows;
+        if (listed.len > 0) self.asked_count += @floatFromInt(listed[0].values.len);
+        const is_worth_it = self.row_count <= self.row_count_max and !self.hasTooMany();
+        if (self.hint.is_used and is_worth_it) return rows;
         rows.close();
         return null;
+    }
+
+    /// Whether so many rows are going to be found, if it goes on like this, that the whole side
+    /// will have to be read anyway. To find the first ones is a waste then.
+    fn hasTooMany(self: *const JoinSide) bool {
+        const other_count = self.other_count orelse return false;
+        if (self.asked_count == 0) return false;
+        const count = self.row_count * other_count / self.asked_count;
+        return count > guess_margin * self.row_count_max;
     }
 
     fn closeOps(self: *JoinSide) void {
@@ -322,6 +341,14 @@ pub fn sideToFind(
     // Not all rows on the left have to have a match.
     if (row_goal) |goal| left_count = @min(left_count, 2 * @as(f64, @floatFromInt(goal)));
     return if (left_count <= try guessRowCount(db, join.right, ops)) .right else .left;
+}
+
+/// About how many rows a side of a join has, or null if nobody knows.
+pub fn guessResultCount(db: *Database, node: *const PlanNode) EngineError!?f64 {
+    var guesser: row_guess.Guesser = .init(db);
+    defer guesser.deinit();
+    const rows = try guesser.rowsOf(node, &.{}) orelse return null;
+    return rows.count;
 }
 
 /// How many times somebody looks for some rows of a node. If it is a join and it is often, an index

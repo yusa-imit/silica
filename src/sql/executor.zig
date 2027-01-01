@@ -5145,6 +5145,7 @@ pub const JoinOp = struct {
 
     /// How many rows of one side to look for on the other at once.
     const batch_max = 1024;
+    const pairs_before_quick = 32;
 
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -5192,6 +5193,9 @@ pub const JoinOp = struct {
     keys: std.ArrayList(join_key.Key) = .empty,
     /// Whether the ON condition says only that the columns of `keys` are equal.
     has_all: bool = false,
+    /// How many pairs were compared, up to when `quick` is worth it.
+    pair_count: u8 = 0,
+    quick: ?QuickCondition = null,
     /// Whether `table` has all of `held_rows`. If not, each one is compared.
     has_table: bool = false,
     /// The places in `held_rows` by the hash of the key.
@@ -5543,7 +5547,23 @@ pub const JoinOp = struct {
         self.held_rows.rows.items[held_index].load(self.sideOf(self.held));
         const condition = self.on_condition orelse return true;
         if (self.has_all) return self.hasEqualKeys();
-        const row = self.pairRow();
+        var row = self.pairRow();
+        const context: quick_condition.Context = .{
+            .io = self.io,
+            .gpa = self.allocator,
+            .catalog = self.catalog,
+        };
+        if (self.quick) |*quick| return try quick.decide(context, &row) == true;
+        if (self.pair_count < pairs_before_quick) {
+            self.pair_count += 1;
+            if (self.pair_count == pairs_before_quick) {
+                const names = try self.shared_names.of(self.allocator, self.names);
+                defer names.release(); // `shared_names` keeps them.
+                row.names = names;
+                row.columns = names.list;
+                self.quick = .of(context, condition, &row);
+            }
+        }
         return try evalCondition(self.io, self.allocator, condition, &row, self.catalog) == true;
     }
 
@@ -5630,6 +5650,7 @@ pub const JoinOp = struct {
         self.held_matched.deinit(gpa);
         self.keys.deinit(gpa);
         self.table.deinit(gpa);
+        if (self.quick) |*quick| quick.deinit();
         self.shared_names.close();
         gpa.free(self.names);
         gpa.free(self.pair);

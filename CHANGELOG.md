@@ -858,6 +858,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **Joins and EXISTS with more conditions than `=` are faster.** With 300,000 orders of 100,000 users:
+  - `NOT EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id AND o.amount > u.limit)` reads the orders once, and not
+    for each user (745 ms, now 235 ms).
+  - `JOIN ... ON a.user_id = b.user_id AND a.id < b.id` no longer looks for its columns by their names for each pair (596
+    ms, now 234 ms).
+  - A join of two large tables sees from the first rows that an index does not pay off for all of them, and reads both
+    tables at once (316 ms, now 181 ms for a sum per group of users).
 - **The first page of a long list comes faster, and the later ones too.** With 300,000 orders of 100,000 users:
   - `GROUP BY` and `DISTINCT` with an ORDER BY and a LIMIT, as in `SELECT user_id, count(*) FROM orders GROUP BY user_id
     ORDER BY user_id LIMIT 10`, read the first rows of an index, and not all orders (113 ms, now 0.1 ms).

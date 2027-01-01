@@ -33,9 +33,31 @@ pub fn copy(from: []const Value, to: []Value) void {
     @memset(to[from.len..], .null_value);
 }
 
+/// Short lists of values out of longer pieces of an arena, one for each row. To ask the arena for
+/// each of them would take longer than to write the values.
+pub const ValueLists = struct {
+    /// What is left of the last piece.
+    free: []Value = &.{},
+    piece_len: usize = piece_min,
+
+    const piece_min = 32;
+    const piece_max = 2048;
+
+    /// Nothing is in the result yet.
+    pub fn take(self: *ValueLists, arena: Allocator, count: usize) Allocator.Error![]Value {
+        if (self.free.len < count) {
+            self.free = try arena.alloc(Value, @max(count, self.piece_len));
+            self.piece_len = @min(2 * self.piece_len, piece_max);
+        }
+        defer self.free = self.free[count..];
+        return self.free[0..count];
+    }
+};
+
 pub const RowStore = struct {
     /// Has all that the rows need.
     arena: std.heap.ArenaAllocator,
+    lists: ValueLists = .{},
     /// Those of the last row. Most rows have the same.
     places: []const u32 = &.{},
 
@@ -50,6 +72,7 @@ pub const RowStore = struct {
     /// The rows are gone after this.
     pub fn clear(self: *RowStore) void {
         self.places = &.{};
+        self.lists = .{};
         _ = self.arena.reset(.retain_capacity);
     }
 
@@ -62,7 +85,7 @@ pub const RowStore = struct {
             }
             self.places = places.items;
         }
-        const own = try arena.alloc(Value, self.places.len);
+        const own = try self.lists.take(arena, self.places.len);
         for (own, self.places) |*to, place| to.* = try values[place].dupe(arena);
         return .{ .places = self.places, .values = own.ptr };
     }
