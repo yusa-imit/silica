@@ -73,6 +73,8 @@ def ask_postgres(psql, statements):
     """As `ask_silica`, in an empty schema."""
     lines = [
         "\\set VERBOSITY verbose",
+        # As in Silica, an error undoes its statement and not the transaction.
+        "\\set ON_ERROR_ROLLBACK on",
         "SET client_min_messages = error;",
         "SET timezone = 'UTC';",
         "SET statement_timeout = '10s';",
@@ -225,16 +227,11 @@ class Comparison:
         statements = generator.Generator(seed).session(count)
         counts = collections.Counter()
         findings = []
-        in_transaction = False
         for index, answer in enumerate(self.run(statements)):
             kind, ours, theirs = answer
             if kind == "none":
                 break
             statement = statements[index]
-            if statement.text in ("BEGIN", "COMMIT", "ROLLBACK"):
-                in_transaction = statement.text == "BEGIN"
-            if in_transaction and kind == "both refuse":
-                break  # PostgreSQL ends the transaction here, and Silica only the statement.
             counts[kind] += 1
             if kind in KINDS:
                 findings.append(Finding(seed, index, kind, statement, ours, theirs))

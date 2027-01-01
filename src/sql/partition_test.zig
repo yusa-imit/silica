@@ -139,6 +139,24 @@ test "a prepared statement follows the partitions" {
     try session.expect("SELECT id FROM m4", "11");
 }
 
+test "a query around a query has the first rows of its partitions" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE m (n INTEGER PRIMARY KEY, s TEXT) PARTITION BY RANGE (n)",
+        "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (10) TO (20)",
+        "CREATE VIEW v AS SELECT s, n + 0 AS other, n FROM m WHERE s <> 'x'",
+        "INSERT INTO m SELECT i, 's' || i FROM generate_series(1, 15) i",
+    });
+    defer session.deinit();
+    try session.expect("SELECT min(q.n), max(q.n) FROM (SELECT * FROM m) q", "1|15");
+    try session.expect("SELECT n, s FROM v ORDER BY n DESC LIMIT 2", "15|s15;14|s14");
+    try session.expect(
+        "SELECT t.n, (WITH w AS (SELECT * FROM m WHERE t.n > 1) SELECT min(w.n) FROM w) " ++
+            "FROM m t WHERE t.n < 3 ORDER BY 1",
+        "1|NULL;2|1",
+    );
+}
+
 test "labels of an enum keep their partitions" {
     var session: Session = try .init(&.{
         "CREATE TYPE size AS ENUM ('a', 'z')",

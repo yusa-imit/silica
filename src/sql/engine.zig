@@ -962,6 +962,8 @@ pub const OperatorChain = struct {
     outer_row_ops: std.ArrayListUnmanaged(*OuterRowOp) = .empty,
     policy_ops: std.ArrayListUnmanaged(*policy_mod.PolicyOp) = .empty,
     target_scan: ?*TargetScanOp = null,
+    /// Has the expressions of the operators that are not in the plan.
+    arena: ?*AstArena = null,
     /// The partitions of a table.
     append: ?*partition_scan.AppendOp = null,
     merge: ?*partition_scan.MergeOp = null,
@@ -1111,6 +1113,10 @@ pub const OperatorChain = struct {
         if (self.merge) |op| op.destroy(allocator);
         for (self.common_tables.items) |table| table.destroy();
         self.common_tables.deinit(allocator);
+        if (self.arena) |arena| {
+            arena.deinit();
+            allocator.destroy(arena);
+        }
         allocator.destroy(self);
     }
 };
@@ -5814,10 +5820,11 @@ pub const Database = struct {
         if (scan.input.* != .project or scan.ctes.len > 0) return null;
         if (scan.locking_clauses.len > 0) return null;
         const project = scan.input.project;
-        var arena: AstArena = .init(self.allocator);
-        defer arena.deinit();
-        const own_items = try push_into.orderInside(&arena, node, items) orelse return null;
         const chain = try self.childChain(ops);
+        const arena = try self.allocator.create(AstArena);
+        arena.* = .init(self.allocator);
+        chain.arena = arena;
+        const own_items = try push_into.orderInside(arena, node, items) orelse return null;
         const scope = try self.enterQuery(scan, chain, ops);
         defer self.leaveQuery(scan, &scope);
         const input = project.input;

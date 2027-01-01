@@ -831,21 +831,30 @@ pub fn readersOf(
     return readers.items;
 }
 
-/// Whether a partition of a table, or one of its partitions, has a BEFORE trigger of its own.
-pub fn partitionsHaveBefore(db: *Database, gpa: Allocator, root: []const u8) EngineError!bool {
+/// Whether a BEFORE trigger can run for a row of a partitioned table, whatever happens to the row:
+/// one of the table, of its partitions, or of the tables that it is a partition of. An UPDATE
+/// deletes a row in one partition and inserts it into another one.
+pub fn familyHasBefore(db: *Database, gpa: Allocator, table: []const u8) EngineError!bool {
     const all = db.catalog.listTriggers(gpa) catch |err| return storageError(err);
     for (all) |trigger| {
-        if (trigger.timing != .before or !trigger.is_enabled) continue;
-        var name = trigger.table;
-        while (db.catalog.tableExists(name) catch |err| return storageError(err)) {
-            const table = try db.openTable(name);
-            defer table.deinit(db.allocator);
-            if (table.parent.len == 0) break;
-            if (std.mem.eql(u8, table.parent, root)) return true;
-            name = try gpa.dupe(u8, table.parent);
-        }
+        if (trigger.timing != .before or trigger.level != .row or !trigger.is_enabled) continue;
+        if (try isWithin(db, gpa, trigger.table, table)) return true;
+        if (try isWithin(db, gpa, table, trigger.table)) return true;
     }
     return false;
+}
+
+/// Whether a table is `outer` or a partition of it, at any depth.
+fn isWithin(db: *Database, gpa: Allocator, table: []const u8, outer: []const u8) EngineError!bool {
+    var name = table;
+    while (!std.mem.eql(u8, name, outer)) {
+        if (!(db.catalog.tableExists(name) catch |err| return storageError(err))) return false;
+        const info = try db.openTable(name);
+        defer info.deinit(db.allocator);
+        if (info.parent.len == 0) return false;
+        name = try gpa.dupe(u8, info.parent);
+    }
+    return true;
 }
 
 fn namesColumn(

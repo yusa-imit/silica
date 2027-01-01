@@ -320,3 +320,37 @@ select tableoid::regclass, * from r order by 2, 3, 4;
 --> ra|a|1|11
 --> ra|a|2|12
 --> rb1|b|7|7
+-- A trigger runs for the rows that an UPDATE moves, and it does not come to them again.
+create table m (id int, n int) partition by range (n);
+create table m1 partition of m for values from (0) to (10);
+create table m2 partition of m for values from (10) to (20);
+create table m3 partition of m for values from (20) to (100) partition by list (n);
+create table m31 partition of m3 for values in (21, 22);
+create table m32 partition of m3 default;
+insert into m values (1, 1), (2, 2), (3, 11);
+create function same() returns trigger language plpgsql as $$ begin return new; end $$;
+create trigger same before insert on m for each row execute function same();
+update m set n = 15 returning *;
+--> 1|15
+--> 2|15
+--> 3|15
+with u as (update m set n = n + id + 5 returning tableoid::regclass part, *) select * from u order by id;
+--> m31|1|21
+--> m31|2|22
+--> m32|3|23
+select tableoid::regclass, * from m order by id;
+--> m31|1|21
+--> m31|2|22
+--> m32|3|23
+update m3 set n = n + 1 returning tableoid::regclass, *;
+--> m31|1|22
+--> m32|2|23
+--> m32|3|24
+update m set n = 5 from (values (1), (3)) v(id) where v.id = m.id returning tableoid::regclass, m.*;
+--> m1|1|5
+--> m1|3|5
+merge into m using (values (1), (2)) v(id) on v.id = m.id when matched then update set n = 30 + m.id;
+select tableoid::regclass, * from m order by id;
+--> m32|1|31
+--> m32|2|32
+--> m1|3|5

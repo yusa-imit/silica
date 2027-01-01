@@ -182,7 +182,7 @@ const Statement = struct {
             if (!reads or !change.target.table.isPartitioned()) continue;
             const gpa = self.arena.allocator();
             const name = change.target.table.name;
-            if (try trigger.partitionsHaveBefore(self.db, gpa, name)) return true;
+            if (try trigger.familyHasBefore(self.db, gpa, name)) return true;
         }
         return false;
     }

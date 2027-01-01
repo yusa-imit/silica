@@ -206,6 +206,15 @@ ZONES = [
     "<-03:30>+03:30",
 ]
 
+# The values of columns that say in which partition a row is, in their order.
+PARTITIONED = {
+    "integer": ["-7", "0", "1", "2", "3", "5", "10"],
+    "text": ["", "9", "B", "a", "ab", "b"],
+    "numeric": ["-3", "0", "1", "2.5", "7"],
+    "date": ["1969-07-20", "2000-01-01", "2024-01-01", "2024-02-29"],
+    "mood": ["ok", "B", "가나", "ab"],
+}
+
 ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
 COMPARISONS = ["=", "<>", "<", "<=", ">", ">="]
 
@@ -686,11 +695,17 @@ def domains_of(kind):
 
 
 class Table:
-    def __init__(self, name, columns, sizes=None, domains=None):
+    """A table, or a view that takes changes."""
+
+    def __init__(self, name, columns, sizes=None, domains=None, base=None):
         self.name = name
+        self.base = base or name  # The table that a change of a view changes.
         self.columns = columns  # Pairs of a name and a type.
         self.sizes = sizes or {}  # The types of the columns that have smaller numbers.
         self.domains = domains or {}  # Those of columns that have one.
+        self.has_key = True  # Whether each `id` is there once.
+        self.has_partitions = False
+        self.generated = []  # Columns that no statement gives a value.
         self.conditions = []  # Those of its indexes.
         self.unique = []  # What ON CONFLICT can name beside the key.
 
@@ -698,12 +713,22 @@ class Table:
         """The type of a column, as CREATE TABLE has it."""
         return self.domains.get(name) or self.sizes.get(name, TYPES[kind][side])
 
+    def scope(self, prefix=""):
+        """The columns. PostgreSQL has no operator between arrays of two sizes of numbers."""
+        nodes = []
+        for name, kind in self.columns + self.generated:
+            text = prefix + name
+            is_small = self.sizes.get(name, "").endswith("[]")
+            nodes.append(Node(kind, text, (), f"{text}::BIGINT[]" if is_small else text))
+        return nodes
+
 
 class Generator:
     def __init__(self, seed):
         self.random = random.Random(seed)
         self.tables = []
         self.names = 0
+        self.has_log = False
 
     # ── Values ──
 
@@ -1028,11 +1053,11 @@ class Generator:
             [value(), found, condition],
         )
 
-    def source(self):
-        table = self.random.choice(self.tables)
+    def source(self, has_key=False):
+        table = self.random.choice([t for t in self.tables if t.has_key or not has_key])
         self.names += 1
         alias = f"s{self.names}"
-        return table, alias, [Node(kind, f"{alias}.{name}") for name, kind in table.columns]
+        return table, alias, table.scope(f"{alias}.")
 
     def scalar_subquery(self, kind, depth, scope):
         table, alias, inner = self.source()
@@ -1080,13 +1105,28 @@ class Generator:
                 and self.random.random() < 0.3
             }
             table = Table(name, columns, sizes, domains)
-            extra = self.constraints(columns)
+            extra = self.constraints(table)
+            key, place, parts_of_it = "id", "", []
+            if self.random.random() < 0.25:
+                key, place, parts_of_it = self.partitions(table)
+                table.has_key = key == "id"
+                table.has_partitions = True
+                extra = [rule for rule in extra if not rule.startswith("UNIQUE")]
+            if key:
+                extra.append(f"PRIMARY KEY ({key})")
+            values = []
+            if self.random.random() < 0.2:
+                kind = self.random.choice(["integer", "text", "boolean", "numeric"])
+                values.append(self.fixed_expression(kind, table.scope()))
+                rule = f"g {TYPES[kind][0]} GENERATED ALWAYS AS ({{0}}) STORED"
+                extra.insert(0, rule)
+                table.generated.append(("g", kind))
             texts = []
             for side in (0, 1):
-                parts = [f"{column} {table.declared(column, kind, side)}" for column, kind in columns]
-                parts[0] += " PRIMARY KEY"
-                texts.append(f"CREATE TABLE {name} ({', '.join(parts + extra)})")
-            statements.append(Node("run", texts[0], (), texts[1]))
+                parts = [f"{own} {table.declared(own, kind, side)}" for own, kind in columns]
+                texts.append(f"CREATE TABLE {name} ({', '.join(parts + extra)}){place}")
+            statements.append(Node("run", texts[0], values, texts[1]))
+            statements += parts_of_it
             for _ in range(self.random.randint(0, 3)):
                 statements += self.index(table)
             if self.random.random() < 0.5:
@@ -1105,7 +1145,165 @@ class Generator:
                         Node("run", f"INSERT INTO {name} VALUES {{0}}", [self.row(table, i)])
                     )
             self.tables.append(table)
+        for table in self.tables:
+            if self.random.random() < 0.25:
+                statements += self.triggers(table)
+        for _ in range(self.random.choice([0, 0, 1, 2])):
+            statements.append(self.view())
         return statements
+
+    def triggers(self, table):
+        """Triggers that change the new rows of a table, leave some out, or write into `log`."""
+        statements = []
+        if not self.has_log:
+            self.has_log = True
+            columns = "what TEXT, place TEXT, id BIGINT, old TEXT, new TEXT"
+            statements.append(Node("run", f"CREATE TABLE log ({columns})"))
+        for _ in range(self.random.choice([1, 1, 2])):
+            self.names += 1
+            name = f"g{self.names}"
+            make = self.random.choice([self.changing_trigger, self.row_trigger, self.table_trigger])
+            when, body = make(table)
+            head = f"CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $fn$ BEGIN "
+            text = head + body.text + " END $fn$"
+            statements.append(Node("run", text, body.children, head + body.pg + " END $fn$"))
+            places = when.text.replace("@", table.name, 1) + f" EXECUTE FUNCTION {name}()"
+            text = f"CREATE TRIGGER {name} {places}"
+            statements.append(Node("run", text, when.children))
+        return statements
+
+    def changing_trigger(self, table):
+        new = table.scope("NEW.")
+        name, kind = self.random.choice(table.columns[1:])
+        children = [self.fitting(table, name, self.expression(kind, 1, new))]
+        text = f"NEW.{name} := {{0}}; "
+        if self.random.random() < 0.3:
+            children.append(self.simple_condition(new))
+            text += "IF {1} THEN RETURN NULL; END IF; "
+        events = self.random.choice(["INSERT", "UPDATE", "INSERT OR UPDATE", f"UPDATE OF {name}"])
+        when = f"BEFORE {events} ON @ FOR EACH ROW"
+        conditions = []
+        if self.random.random() < 0.4:
+            conditions.append(self.simple_condition(new))
+            when += " WHEN ({0})"
+        return Node("when", when, conditions), Node("body", text + "RETURN NEW;", children)
+
+    def row_trigger(self, table):
+        name, _ = self.random.choice(table.columns[1:])
+        events = self.random.choice(["INSERT OR UPDATE OR DELETE", "UPDATE", "DELETE OR INSERT"])
+        values = f"TG_OP, TG_TABLE_NAME, coalesce(NEW.id, OLD.id), OLD.{name}, NEW.{name}"
+        when = f"{self.random.choice(['AFTER', 'AFTER', 'BEFORE'])} {events} ON @ FOR EACH ROW"
+        text = f"INSERT INTO log VALUES ({values}); "
+        text += "IF TG_OP = 'DELETE' THEN RETURN OLD; END IF; RETURN NEW;"
+        return Node("when", when), Node("body", text)
+
+    def table_trigger(self, table):
+        name, _ = self.random.choice(table.columns[1:])
+        event = self.random.choice(["INSERT", "UPDATE", "DELETE"])
+        kind = "OLD" if event == "DELETE" else self.random.choice(["NEW", "NEW", "OLD"])
+        if event == "INSERT":
+            kind = "NEW"
+        when = f"AFTER {event} ON @ REFERENCING {kind} TABLE AS rows FOR EACH STATEMENT"
+        values = f"TG_OP, TG_TABLE_NAME, count(*), min(id)::text, count({name})::text"
+        text = f"INSERT INTO log SELECT {values} FROM rows; RETURN NULL;"
+        return Node("when", when), Node("body", text)
+
+    def fixed_expression(self, kind, scope):
+        """An expression whose value does not depend on settings such as the time zone."""
+        numbers = [column for column in scope if column.type == "integer"]
+        texts = [column for column in scope if column.type == "text"]
+        number = self.random.choice(numbers)
+        if texts and self.random.random() < 0.5:
+            text = self.random.choice(texts)
+            forms = {
+                "integer": "length({0})",
+                "text": "upper({0}) || '!'",
+                "boolean": "{0} LIKE 'a%'",
+                "numeric": "length({0}) * 1.5",
+            }
+            return Node(kind, forms[kind], [text])
+        forms = {
+            "integer": "{0} % 7 + 1",
+            "text": "CASE WHEN {0} > 1 THEN 'many' END",
+            "boolean": "{0} IS NULL",
+            "numeric": "coalesce({0} % 100, 0) / 8.0",
+        }
+        return Node(kind, forms[kind], [number])
+
+    def partitions(self, table):
+        """The primary key of a table that has its rows in partitions, what stands behind its
+        columns, and the partitions. Without some of them, rows have no place."""
+        name, kind = self.random.choice(
+            [pair for pair in table.columns if pair[1] in PARTITIONED]
+        )
+        needs_key = table.name == "u" and not self.tables[0].has_key
+        if needs_key or name in table.domains:
+            name, kind = "id", "integer"
+        key = "id" if name == "id" else self.random.choice(["", f"id, {name}", f"{name}, id"])
+        # The hash of an enum is another one in Silica.
+        methods = ["RANGE", "LIST"] if kind == "mood" else ["RANGE", "LIST", "HASH"]
+        method = self.random.choice(methods)
+        new = f"CREATE TABLE {table.name}_{{}} PARTITION OF {table.name} "
+        if method == "HASH":
+            count = self.random.choice([2, 3])
+            texts = [f"FOR VALUES WITH (MODULUS {count}, REMAINDER {i})" for i in range(count)]
+        elif method == "LIST":
+            values = [f"'{value}'" for value in PARTITIONED[kind]]
+            if name == "id":
+                values = [str(number) for number in range(1, 15)]
+            values += ["NULL"] if not key else []
+            self.random.shuffle(values)
+            middle = self.random.randint(1, len(values) - 1)
+            lists = [", ".join(part) for part in (values[:middle], values[middle:])]
+            texts = [f"FOR VALUES IN ({part})" for part in lists]
+        else:
+            edges = [f"'{value}'" for value in PARTITIONED[kind]]
+            if name == "id":
+                edges = [str(number) for number in sorted(self.random.sample(range(1, 20), 2))]
+            edges = ["MINVALUE", *edges, "MAXVALUE"]
+            texts = [f"FOR VALUES FROM ({a}) TO ({b})" for a, b in zip(edges, edges[1:])]
+        if method != "HASH":
+            if self.random.random() < 0.3:
+                texts.pop(self.random.randrange(len(texts)))
+            if self.random.random() < 0.6:
+                texts.append("DEFAULT")
+        statements = [Node("run", new.format(i) + text) for i, text in enumerate(texts)]
+        if self.random.random() < 0.2:
+            last = len(statements) - 1
+            statements[last] = Node("run", statements[last].text + " PARTITION BY HASH (id)")
+            for i in range(2):
+                text = f"CREATE TABLE {table.name}_{last}_{i} PARTITION OF {table.name}_{last} "
+                text += f"FOR VALUES WITH (MODULUS 2, REMAINDER {i})"
+                statements.append(Node("run", text))
+        return key, f" PARTITION BY {method} ({name})", statements
+
+    def view(self):
+        """A view of a table, or of another view, that takes changes."""
+        table = self.random.choice(self.tables)
+        self.names += 1
+        name = f"v{self.names}"
+        others = table.columns[1:]
+        columns = self.random.sample(others, self.random.randint(3, len(others)))
+        columns = [table.columns[0], *columns]
+        kept = {column for column, _ in columns}
+        view = Table(
+            name,
+            columns,
+            {column: size for column, size in table.sizes.items() if column in kept},
+            {column: domain for column, domain in table.domains.items() if column in kept},
+            table.base,
+        )
+        text = f"CREATE VIEW {name} AS SELECT {', '.join(name for name, _ in columns)}"
+        text += f" FROM {table.name}"
+        conditions = []
+        if self.random.random() < 0.7:
+            scope = table.scope()
+            conditions.append(self.simple_condition(scope))
+            text += " WHERE {0}"
+        check = ["", "", " WITH CHECK OPTION", " WITH LOCAL CHECK OPTION"]
+        view.has_key = table.has_key
+        self.tables.append(view)
+        return Node("run", text + self.random.choice(check), conditions)
 
     def index(self, table):
         """An index of a column or of expressions, for all rows or for some."""
@@ -1142,18 +1340,18 @@ class Generator:
         text = f"CREATE {unique}INDEX i{self.names} ON {table.name} {columns}{where}"
         return [Node("run", text, children)]
 
-    def constraints(self, columns):
+    def constraints(self, table):
         """Constraints that some of the rows break."""
         makers = (self.unique, self.check)
-        return [make(columns) for make in makers if self.random.random() < 0.3]
+        return [make(table) for make in makers if self.random.random() < 0.3]
 
-    def unique(self, columns):
-        simple = [name for name, kind in columns if "[]" not in kind and kind not in SEARCHED]
+    def unique(self, table):
+        simple = [name for name, kind in table.columns if "[]" not in kind and kind not in SEARCHED]
         names = self.random.sample(simple, min(len(simple), self.random.randint(1, 2)))
         return f"UNIQUE ({', '.join(names)})"
 
-    def check(self, columns):
-        numbers = [name for name, kind in columns if kind in ("integer", "numeric", "real")]
+    def check(self, table):
+        numbers = [name for name, kind in table.columns if kind in ("integer", "numeric", "real")]
         operator = self.random.choice(COMPARISONS)
         number = self.random.choice(["0", "1", "3"])
         return f"CHECK ({self.random.choice(numbers)} {operator} {number})"
@@ -1166,25 +1364,26 @@ class Generator:
         else:
             self.names += 1
             make = self.random.choice([self.unique, self.check, self.foreign_key])
-            rule = f"ADD CONSTRAINT c{self.names} {make(table.columns)}"
+            rule = f"ADD CONSTRAINT c{self.names} {make(table)}"
         return Node("run", f"ALTER TABLE {table.name} {rule}")
 
-    def foreign_key(self, columns):
-        numbers = [name for name, kind in columns if kind == "integer"]
+    def foreign_key(self, table):
+        numbers = [name for name, kind in table.columns if kind == "integer"]
         rule = f"FOREIGN KEY ({self.random.choice(numbers)})"
         rule += f" REFERENCES {self.random.choice(self.tables).name} (id)"
         for event in ("DELETE", "UPDATE"):
             if self.random.random() < 0.5:
                 rule += f" ON {event} {self.random.choice(ACTIONS)}"
         rule += self.random.choice(["", " DEFERRABLE", " DEFERRABLE INITIALLY DEFERRED"])
-        # Most of the rows that are there break it.
-        return rule + (" NOT VALID" if self.random.random() < 0.8 else "")
+        # Most of the rows that are there break it. PostgreSQL has this not for partitions.
+        is_valid = table.has_partitions or self.random.random() < 0.2
+        return rule + ("" if is_valid else " NOT VALID")
 
     def new_values(self):
         """ALTER COLUMN ... TYPE for columns that keep their type and get other values."""
         table = self.random.choice(self.tables)
         columns = self.random.sample(table.columns[1:], self.random.randint(1, 3))
-        scope = [Node(kind, name) for name, kind in table.columns]
+        scope = table.scope()
         values = [
             self.fitting(table, name, self.typed_expression(kind, 2, scope))
             for name, kind in columns
@@ -1193,7 +1392,7 @@ class Generator:
         rule = self.random.choice(
             [
                 f"DROP CONSTRAINT IF EXISTS c{self.random.randint(1, self.names)}",
-                f"ADD CONSTRAINT c{self.names} {self.check(table.columns)}",
+                f"ADD CONSTRAINT c{self.names} {self.check(table)}",
                 f"ALTER {columns[0][0]} SET NOT NULL",
                 f"ALTER {columns[0][0]} DROP NOT NULL",
             ]
@@ -1217,7 +1416,12 @@ class Generator:
     def fitting(self, table, name, value):
         """The value for a column. Few of them are too large for it."""
         size = table.sizes.get(name)
-        if size is None or self.random.random() < 0.02:
+        if self.random.random() < 0.02:
+            return value
+        if value.type == "mood" and value.children:
+            # PostgreSQL makes a TEXT of something like coalesce('ok', 'B').
+            return Node("mood", "CAST({0} AS mood)", [value])
+        if size is None:
             return value
         if size.endswith("[]"):
             return Node("fixed", "(CASE WHEN 1000 > ALL({0}) THEN {0} END)", [value])
@@ -1300,7 +1504,8 @@ class Generator:
         shared = f"j{self.names}"
         join = self.random.choice(["JOIN", "LEFT JOIN", "RIGHT JOIN", "FULL JOIN"])
         text = f"{{0}} {join} {{1}} USING (id) AS {shared}"
-        return Node("from", text, [node, right]), scope + columns + [Node("integer", f"{shared}.id")]
+        columns = [*columns, Node("integer", f"{shared}.id")]
+        return Node("from", text, [node, right]), scope + columns
 
     def lateral(self, depth, scope):
         """A query or a function that reads the tables in `scope`, and its columns."""
@@ -1525,8 +1730,11 @@ class Generator:
         return Node("fixed", function + over + frame + ")", children)
 
     def query(self):
-        if self.random.random() < 0.85:
+        chance = self.random.random()
+        if chance < 0.85:
             return self.plain_query()
+        if chance < 0.88:
+            return self.recursion()
         # Every query inside the statement can read the WITH query.
         source, alias, inner = self.source()
         self.names += 1
@@ -1540,14 +1748,56 @@ class Generator:
         places = ", ".join(f"{{{i}}}" for i in range(len(kinds)))
         names = ", ".join(name for name, _ in table.columns)
         text = (
-            f"WITH {table.name} ({names}) AS (SELECT {alias}.id, {places} FROM {source.name} {alias}"
-            f" WHERE {{{len(kinds)}}}) {{{len(kinds) + 1}}}"
+            f"WITH {table.name} ({names}) AS (SELECT {alias}.id, {places}"
+            f" FROM {source.name} {alias} WHERE {{{len(kinds)}}}) {{{len(kinds) + 1}}}"
         )
         tables = self.tables
         self.tables = [
-            Table(f"public.{other.name}", other.columns) if other.name == hidden else other
+            Table(f"public.{other.name}", other.columns, other.sizes)
+            if other.name == hidden
+            else other
             for other in tables
         ] + [table, table]
+        node = self.plain_query()
+        self.tables = tables
+        return Node(node.type, text, children + [node])
+
+    def recursion(self):
+        """A WITH query that goes from row to row, and a query that reads it."""
+        source, alias, inner = self.source(has_key=True)
+        self.names += 1
+        name = f"w{self.names}"
+        kinds = [self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 2))]
+        columns = [("id", "integer"), *((f"c{i}", kind) for i, kind in enumerate(kinds))]
+        table = Table(name, columns + [("depth", "integer")])
+        other, beside, outer = self.source(has_key=True)
+        outer += [Node(kind, f"{name}.{column}") for column, kind in table.columns]
+        children = [self.typed_expression(kind, 1, inner) for kind in kinds]
+        children.append(self.simple_condition(inner))
+        children += [self.typed_expression(kind, 1, outer) for kind in kinds]
+        if self.random.random() < 0.7:
+            children.append(Node("boolean", "true"))
+        else:
+            children.append(self.expression("boolean", 1, outer))
+        count = len(kinds)
+        first = ", ".join(f"{{{i}}}" for i in range(count))
+        second = ", ".join(f"{{{i}}}" for i in range(count + 1, 2 * count + 1))
+        names = ", ".join(column for column, _ in table.columns)
+        union = self.random.choice(["UNION ALL", "UNION ALL", "UNION"])
+        # No two paths come to the same row, so that the ids are those of one row each.
+        step = self.random.choice([2, 3, 4, -3])
+        start = 1 if step > 0 else 7
+        starts = f"{alias}.id BETWEEN {start} AND {start + abs(step) - 1}"
+        text = (
+            f"WITH RECURSIVE {name} ({names}) AS"
+            f" (SELECT CAST({alias}.id AS BIGINT), {first}, CAST(1 AS BIGINT)"
+            f" FROM {source.name} {alias} WHERE {starts} AND {{{count}}} {union}"
+            f" SELECT CAST({beside}.id AS BIGINT), {second}, {name}.depth + 1 FROM {name}"
+            f" JOIN {other.name} {beside} ON {beside}.id = {name}.id + {step}"
+            f" WHERE {name}.depth < 4 AND {{{2 * count + 1}}}) {{{2 * count + 2}}}"
+        )
+        tables = self.tables
+        self.tables = self.tables + [table, table]
         node = self.plain_query()
         self.tables = tables
         return Node(node.type, text, children + [node])
@@ -1592,9 +1842,59 @@ class Generator:
             node = Node("ordered", text, [node])
         return node
 
+    def merge(self, table):
+        self.names += 1
+        target = f"m{self.names}"
+        source, alias, columns = self.source(has_key=True)
+        scope = table.scope(f"{target}.")
+        offset = self.random.choice([0, 0, 1, 5])
+        text = f"MERGE INTO {table.name} {target} USING {source.name} {alias}"
+        text += f" ON {target}.id = {alias}.id + {offset}"
+        children = []
+
+        def add(node):
+            children.append(node)
+            return f"{{{len(children) - 1}}}"
+
+        def values(names, scope):
+            given = [(name, self.expression(kind, 1, scope)) for name, kind in names]
+            return [add(self.fitting(table, name, value)) for name, value in given]
+
+        for _ in range(self.random.choice([1, 2, 2, 3])):
+            is_matched = self.random.random() < 0.6
+            own = scope + columns if is_matched else columns
+            text += " WHEN MATCHED" if is_matched else " WHEN NOT MATCHED"
+            if self.random.random() < 0.5:
+                text += f" AND {add(self.expression('boolean', 1, own))}"
+            text += " THEN "
+            if self.random.random() < 0.15:
+                text += "DO NOTHING"
+            elif not is_matched:
+                names = self.random.sample(table.columns[1:], self.random.randint(1, 2))
+                listed = ", ".join(name for name, _ in names)
+                places = ", ".join(values(names, own))
+                text += f"INSERT (id, {listed}) VALUES ({alias}.id + {offset}, {places})"
+            elif self.random.random() < 0.3:
+                text += "DELETE"
+            else:
+                names = self.random.sample(table.columns[1:], self.random.randint(1, 2))
+                places = values(names, own)
+                text += "UPDATE SET "
+                text += ", ".join(f"{name} = {place}" for (name, _), place in zip(names, places))
+        return Node("run", text, children)
+
+    def changes(self):
+        """Some changes, and the rows that they leave."""
+        statements = [self.change() for _ in range(self.random.randint(1, 3))]
+        table = self.random.choice(self.tables)
+        return statements + [Node("select", f"SELECT * FROM {table.name}")]
+
     def change(self):
         if self.random.random() < 0.15:
             return self.change_with_others()
+        if self.random.random() < 0.07:
+            # MERGE into a view is new in PostgreSQL 17.
+            return self.merge(self.random.choice([t for t in self.tables if t.base == t.name]))
         table = self.random.choice(self.tables)
         if self.random.random() < 0.15:
             node = self.joined_change(table)
@@ -1615,7 +1915,11 @@ class Generator:
         want, or an id."""
         self.names += 1
         first, second = f"w{self.names}", f"x{self.names}"
-        free = self.random.sample(self.tables, len(self.tables))
+        free = {}
+        for table in self.random.sample(self.tables, len(self.tables)):
+            free.setdefault(table.base, table)
+        free = list(free.values())
+        has_key = free[-1].has_key
         parts = [self.returning(self.plain_change(free.pop()))]
         heads = [f"{first} AS ({{0}})"]
         if self.random.random() < 0.5:
@@ -1641,9 +1945,9 @@ class Generator:
         if style < 0.6:
             text = f"DELETE FROM {table.name} WHERE id IN (SELECT id + {place} FROM {first})"
             return Node("returning", head + text + " RETURNING *", parts)
-        if style < 0.8:
+        if style < 0.8 and has_key:
             name, kind = self.random.choice(table.columns[1:])
-            scope = [Node(k, f"{table.name}.{n}") for n, k in table.columns]
+            scope = table.scope(f"{table.name}.")
             parts.append(self.fitting(table, name, self.expression(kind, 1, scope)))
             text = (
                 f"UPDATE {table.name} SET {name} = {{{place}}} FROM {first}"
@@ -1659,10 +1963,10 @@ class Generator:
         PostgreSQL does not say which of several it takes."""
         self.names += 1
         alias = f"s{self.names}"
-        scope = [Node(kind, f"{alias}.{name}") for name, kind in table.columns]
+        scope = table.scope(f"{alias}.")
         tables, conditions = "", []
         for i in range(self.random.choice([1, 1, 2])):
-            other, name, columns = self.source()
+            other, name, columns = self.source(has_key=True)
             keys = [column for column in scope if column.type == "integer"]
             partner = Node("on", f"({name}.id = {{0}})", [self.random.choice(keys)])
             if i > 0 and self.random.random() < 0.5:
@@ -1714,7 +2018,7 @@ class Generator:
         return ", ".join(f"{name} = {place}" for name, place in zip(names, places)), values
 
     def plain_change(self, table):
-        scope = [Node(kind, name) for name, kind in table.columns]
+        scope = table.scope()
         choice = self.random.random()
         condition = (
             self.simple_condition(scope)
@@ -1731,7 +2035,7 @@ class Generator:
         if choice < 0.6:
             columns = self.random.sample(table.columns[1:], self.random.randint(1, 3))
             names = ", ".join(name for name, _ in columns)
-            source, alias, scope = self.source()
+            source, alias, scope = self.source(has_key=True)
             place = self.random.choice([0, 3, 20])
             values = [
                 self.fitting(table, name, self.expression(kind, 2, scope)) for name, kind in columns
@@ -1755,11 +2059,7 @@ class Generator:
                 key, conditions = "", []
             return Node("run", f"{text} ON CONFLICT {key} DO NOTHING", [row] + conditions)
         name, kind = self.random.choice(table.columns[1:])
-        scope = [
-            Node(k, f"{table_name}.{n}")
-            for table_name in (table.name, "excluded")
-            for n, k in table.columns
-        ]
+        scope = table.scope(f"{table.name}.") + table.scope("excluded.")
         children = [row] + conditions
         place = len(children)
         children.append(self.fitting(table, name, self.expression(kind, 1, scope)))
@@ -1834,7 +2134,13 @@ class Generator:
                 if self.random.random() < 0.2:
                     time = self.random.choice(["DEFERRED", "IMMEDIATE"])
                     statements.append(Node("run", f"SET CONSTRAINTS ALL {time}"))
-                statements += [self.change() for _ in range(self.random.randint(1, 4))]
+                for _ in range(self.random.choice([0, 0, 1, 2])):
+                    statements += self.changes()
+                    statements.append(Node("run", "SAVEPOINT a"))
+                    statements += self.changes()
+                    step = self.random.choice(["ROLLBACK TO a", "ROLLBACK TO a", "RELEASE a"])
+                    statements.append(Node("run", step))
+                statements += self.changes()
                 statements.append(Node("run", self.random.choice(["COMMIT", "ROLLBACK"])))
             elif chance < 0.03:
                 statements.append(self.other_constraint())
@@ -1842,10 +2148,15 @@ class Generator:
                 statements.append(self.new_values())
             elif chance < 0.04:
                 statements += self.numbers()
+            elif chance < 0.06:
+                options = self.random.choice(["ANALYZE, COSTS off", "COSTS off", "VERBOSE"])
+                statements.append(Node("run", f"EXPLAIN ({options}) {{0}}", [self.query()]))
             elif chance < 0.2:
                 statements.append(self.change())
-                table = self.random.choice(self.tables)
-                statements.append(Node("select", f"SELECT * FROM {table.name}"))
+                name = self.random.choice(self.tables).name
+                if self.has_log and self.random.random() < 0.4:
+                    name = "log"
+                statements.append(Node("select", f"SELECT * FROM {name}"))
             else:
                 statements.append(self.query())
         return self.with_zones(statements)
@@ -1855,7 +2166,9 @@ class Generator:
         result = []
         for i, statement in enumerate(statements):
             if self.random.random() < (0.5 if i == 0 else 0.02):
-                result.append(Node("run", f"SET TIME ZONE '{self.random.choice(ZONES)}'"))
+                text = f"SET TIME ZONE '{self.random.choice(ZONES)}'"
+                # A function of PostgreSQL keeps the times that it has read in another zone.
+                result.append(Node("run", text, pg=f"{text}; DISCARD PLANS"))
             result.append(statement)
         return result
 

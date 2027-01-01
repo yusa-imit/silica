@@ -390,3 +390,21 @@ EXPLAIN SELECT * FROM nix;
 --> ERROR 42P01: relation "nix" does not exist
 SELECT count(*) FROM users;
 --> 5000
+-- VERBOSE and an index that finds places.
+create table tagged (id int, tags int[]);
+create index tagged_tags on tagged using gin (tags);
+set enable_seqscan = off;
+explain (costs off, verbose) select id from tagged where tags @> '{1}'::int[];
+--> Bitmap Heap Scan on public.tagged
+-->   Output: id
+-->   Recheck Cond: (tagged.tags @> '{1}'::integer[])
+-->   ->  Bitmap Index Scan on tagged_tags
+-->         Index Cond: (tagged.tags @> '{1}'::integer[])
+explain (costs off, verbose) select id from tagged where tags @> '{1}'::int[] and id > 3;
+--> Bitmap Heap Scan on public.tagged
+-->   Output: id
+-->   Recheck Cond: (tagged.tags @> '{1}'::integer[])
+-->   Filter: (tagged.id > 3)
+-->   ->  Bitmap Index Scan on tagged_tags
+-->         Index Cond: (tagged.tags @> '{1}'::integer[])
+reset enable_seqscan;
