@@ -1,5 +1,5 @@
-//! Command-line front end for Silica: argument parsing and the embedded SQL shell
-//! (REPL), with dispatch to the TUI browser and the server mode.
+//! Command-line front end for Silica: argument parsing and the embedded SQL shell, with dispatch to
+//! the server mode and to `silica restore`.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -10,9 +10,12 @@ const silica = @import("silica");
 const archive_flags = @import("server/archive_flags.zig");
 const login_mod = @import("server/login.zig");
 const server_mod = @import("server/server.zig");
+const stop_key = @import("stop_key.zig");
 const stop_signal = @import("server/stop_signal.zig");
 const raft_flags = @import("server/raft_flags.zig");
 const restore_command = @import("restore_command.zig");
+const shell_input = @import("shell_input.zig");
+const typing = @import("typing.zig");
 const memory_size = @import("memory_size.zig");
 
 const version = silica.version;
@@ -22,6 +25,7 @@ const Value = executor.Value;
 const cast = silica.cast;
 const Row = executor.Row;
 const Database = silica.engine.Database;
+const readLine = shell_input.readLine;
 const QueryResult = silica.engine.QueryResult;
 const StatementIterator = silica.tokenizer.StatementIterator;
 const TableInfo = silica.catalog.TableInfo;
@@ -301,12 +305,10 @@ pub fn main(init: std.process.Init) !void {
     const is_interactive = stdin.isTty(io) catch false;
     if (is_interactive) printBanner(stdout, db_path);
 
-    // Simple stdin-based REPL loop
-    var stdin_buf: [8192]u8 = undefined;
-    var reader = stdin.reader(io, &stdin_buf);
-
-    var line_buf: Io.Writer.Allocating = .init(allocator);
-    defer line_buf.deinit();
+    var input: shell_input.Input = undefined; // SAFETY: `open` fills it.
+    try input.open(init, &db, is_interactive);
+    if (is_interactive) stop_key.use();
+    defer input.close();
     var input_buf = std.ArrayListUnmanaged(u8).empty;
     defer input_buf.deinit(allocator);
 
@@ -338,23 +340,17 @@ pub fn main(init: std.process.Init) !void {
 
     var has_failed = false;
     read: while (true) {
-        if (is_interactive) {
-            stdout.writeAll(if (is_continuation) continue_prompt else main_prompt) catch {};
-            stdout.flush() catch {};
-        }
-
-        const has_line = readLine(&reader.interface, &line_buf) catch {
+        const prompts: shell_input.Prompts = .{ .first = main_prompt, .next = continue_prompt };
+        const line = input.next(stdout, prompts, !is_continuation) catch {
             printError(stderr, "Failed to read input.");
             stderr.flush() catch {};
             has_failed = true;
             break;
-        };
-        if (!has_line) {
+        } orelse {
             if (is_interactive) stdout.writeAll("\nBye!\n") catch {};
             stdout.flush() catch {};
             break;
-        }
-        const line = line_buf.written();
+        };
 
         // Handle dot-commands (only on first line, not continuation)
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
@@ -430,7 +426,7 @@ pub fn main(init: std.process.Init) !void {
                 &last_rows_affected,
                 log_file,
                 show_eqp,
-                .{ .reader = &reader.interface, .is_interactive = is_interactive },
+                .{ .input = &input },
                 route,
                 stdout,
                 stderr,
@@ -455,15 +451,6 @@ fn printBanner(stdout: anytype, db_path: []const u8) void {
     stdout.print("Database: {s}\n", .{db_path}) catch {};
     stdout.writeAll("Type .help for usage hints, .quit to exit.\n\n") catch {};
     stdout.flush() catch {};
-}
-
-/// Read the next line, of any length, without its '\n'. False at the end of the input.
-fn readLine(reader: *Io.Reader, line: *Io.Writer.Allocating) !bool {
-    line.clearRetainingCapacity();
-    const length = try reader.streamDelimiterEnding(&line.writer, '\n');
-    const has_end = reader.bufferedLen() > 0;
-    if (has_end) reader.toss(1);
-    return has_end or length > 0;
 }
 
 /// Whether the line is a command of psql. No statement begins with a backslash. The files of
@@ -543,9 +530,26 @@ const ExecRoute = struct {
 
 /// Gives the lines that follow a statement. Those behind COPY ... FROM STDIN are its data.
 const NextLines = struct {
-    /// Null if there are none.
+    /// Those of the shell.
+    input: ?*shell_input.Input = null,
+    /// Those of a file. Without both there are none.
     reader: ?*Io.Reader = null,
-    is_interactive: bool = false,
+
+    fn areTyped(self: *const NextLines) bool {
+        return if (self.input) |input| input.is_typed else false;
+    }
+
+    fn next(self: *const NextLines, out: *Io.Writer, line: *Io.Writer.Allocating) !bool {
+        const input = self.input orelse
+            return if (self.reader) |reader| readLine(reader, line) else false;
+        typing.is_data = true;
+        defer typing.is_data = false;
+        const own = try input.next(out, .{ .first = ">> ", .next = ">> " }, false) orelse
+            return false;
+        line.clearRetainingCapacity();
+        try line.writer.writeAll(own);
+        return true;
+    }
 };
 
 /// Execute SQL, sending output to the .once file, the .output file, or stdout. Returns whether it
@@ -626,6 +630,9 @@ fn execAndDisplay(
     stdout: anytype,
     stderr: anytype,
 ) bool {
+    stop_key.begin(db);
+    defer stop_key.end();
+
     // Prepend EXPLAIN if .eqp is enabled and query is not already EXPLAIN
     var explain_buf: [16384]u8 = undefined;
     const sql_to_execute = explainPrefixed(&explain_buf, sql, show_eqp);
@@ -691,23 +698,18 @@ fn copyIn(
             failure = err;
         };
     } else |err| {
-        if (next_lines.is_interactive) return err;
-        skipCopyData(allocator, next_lines.reader);
+        skipCopyData(allocator, &next_lines, stdout);
         return err;
     }
     defer upload.close();
-    if (next_lines.is_interactive) stdout.writeAll(
+    if (next_lines.areTyped() and !next_lines.input.?.hasMore()) stdout.writeAll(
         "Enter the data, and at its end a line that has only \\.\n",
     ) catch {};
 
     var line: Io.Writer.Allocating = .init(allocator);
     defer line.deinit();
     while (true) {
-        if (next_lines.is_interactive) {
-            stdout.writeAll(">> ") catch {};
-            stdout.flush() catch {};
-        }
-        if (!try readCopyLine(next_lines.reader, &line)) break;
+        if (!try readCopyLine(&next_lines, stdout, &line)) break;
         if (failure != null) continue;
         upload.give(line.written()) catch |err| {
             failure = err;
@@ -718,19 +720,26 @@ fn copyIn(
 }
 
 /// Reads the next line of the data of a COPY, with its end. False if there is none.
-fn readCopyLine(lines: ?*Io.Reader, line: *Io.Writer.Allocating) error{ExecutionError}!bool {
-    const reader = lines orelse return false;
-    const has_line = readLine(reader, line) catch return error.ExecutionError;
+fn readCopyLine(
+    lines: *const NextLines,
+    stdout: *Io.Writer,
+    line: *Io.Writer.Allocating,
+) error{ExecutionError}!bool {
+    const has_line = lines.next(stdout, line) catch return error.ExecutionError;
     if (!has_line) return false;
     if (std.mem.eql(u8, std.mem.trimEnd(u8, line.written(), "\r"), "\\.")) return false;
     line.writer.writeByte('\n') catch return error.ExecutionError;
     return true;
 }
 
-fn skipCopyData(allocator: std.mem.Allocator, reader: ?*Io.Reader) void {
+/// Somebody who types has given only the data that came with the statement.
+fn skipCopyData(allocator: std.mem.Allocator, lines: *const NextLines, stdout: *Io.Writer) void {
     var line: Io.Writer.Allocating = .init(allocator);
     defer line.deinit();
-    while (readCopyLine(reader, &line) catch false) {}
+    while (true) {
+        if (lines.areTyped() and !lines.input.?.hasMore()) return;
+        if (!(readCopyLine(lines, stdout, &line) catch false)) return;
+    }
 }
 
 /// Runs COPY ... TO STDOUT. Its lines are the whole output, so that they can go into a file.
@@ -1786,17 +1795,21 @@ fn readAndExecuteFile(
                 stderr,
             );
 
-            // If bail_on_error is enabled and execution failed, stop reading the file
-            if (bail_on_error and !success) {
-                const text = "Error: Script execution stopped due to bail on error setting\n";
-                return stderr.writeAll(text) catch {};
-            }
+            if (!success and endsScript(bail_on_error, stderr)) return;
         }
         pending.replaceRangeAssumeCapacity(0, pending.items.len - statements.rest().len, "");
     }
 
     var statements = StatementIterator.init(pending.items);
     reportScriptEnd(stdout, stderr, statements.rest(), statement_count, filename);
+}
+
+/// Whether a statement that has failed is the last one of a script.
+fn endsScript(bail_on_error: bool, stderr: anytype) bool {
+    if (stop_key.isPressed()) return true;
+    if (!bail_on_error) return false;
+    stderr.writeAll("Error: Script execution stopped due to bail on error setting\n") catch {};
+    return true;
 }
 
 /// Warn about a trailing unterminated statement, then print the executed count.
@@ -2591,6 +2604,9 @@ fn printError(writer: anytype, message: []const u8) void {
 test {
     _ = archive_flags;
     _ = restore_command;
+    _ = shell_input;
+    _ = stop_key;
+    _ = typing;
 }
 
 test "printUsage does not error" {
@@ -2609,6 +2625,23 @@ test "printError formats error message" {
     const output = w.buffered();
     try std.testing.expect(std.mem.find(u8, output, "error") != null);
     try std.testing.expect(std.mem.find(u8, output, "something went wrong") != null);
+}
+
+test "the editor completes the commands of .help" {
+    var help: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer help.deinit();
+    printHelp(&help.writer);
+    var lines = std.mem.tokenizeScalar(u8, help.written(), '\n');
+    while (lines.next()) |line| {
+        if (line[0] != '.') continue;
+        const name = line[0..std.mem.findScalar(u8, line, ' ').?];
+        for (typing.commands) |command| {
+            if (std.mem.eql(u8, command, name)) break;
+        } else return error.TestExpectedCommand;
+    }
+    for (typing.commands) |command| {
+        try std.testing.expect(std.mem.find(u8, help.written(), command) != null);
+    }
 }
 
 test "handleDotCommand help" {
@@ -11603,20 +11636,6 @@ test "reportScriptEnd - unterminated statement warns" {
     try std.testing.expectEqualStrings("Executed 0 statement(s) from b.sql\n", w.buffered());
     const warning = ew.buffered();
     try std.testing.expect(std.mem.find(u8, warning, "it has no ';'") != null);
-}
-
-test "readLine - a line that is longer than the buffer of the reader" {
-    const gpa = std.testing.allocator;
-    var line: Io.Writer.Allocating = .init(gpa);
-    defer line.deinit();
-    var reader: Io.Reader = .fixed("a b \n\nlast");
-    try std.testing.expect(try readLine(&reader, &line));
-    try std.testing.expectEqualStrings("a b ", line.written());
-    try std.testing.expect(try readLine(&reader, &line));
-    try std.testing.expectEqualStrings("", line.written());
-    try std.testing.expect(try readLine(&reader, &line));
-    try std.testing.expectEqualStrings("last", line.written());
-    try std.testing.expect(!try readLine(&reader, &line));
 }
 
 test ".read takes the data of COPY from the file, and the guards of pg_dump" {

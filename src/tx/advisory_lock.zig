@@ -296,6 +296,13 @@ pub const Session = struct {
         self.wish.store(.none, .monotonic);
     }
 
+    /// The statement has to stop. A signal can call this in the middle of anything, so it takes no
+    /// lock. A session that begins to sleep at the same moment can miss it, but not the next one.
+    pub fn stopFromSignal(self: *Session, io: Io) void {
+        _ = self.wish.cmpxchgStrong(.none, .stop, .monotonic, .monotonic);
+        self.locks.changed.broadcast(io);
+    }
+
     pub fn hasToLeave(self: *const Session) bool {
         return self.wish.load(.monotonic) == .leave;
     }

@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **The shell can edit, repeat and complete statements**: the arrow keys and those of Emacs move in a statement of
+  several lines and bring back earlier ones, and Tab completes keywords, functions, commands, tables and columns. An
+  arrow key wrote `^[[D` before. What was typed is kept in `~/.silica_history`, without passwords. See
+  [The Shell](docs/GETTING_STARTED.md#the-shell).
+- **Ctrl+C stops the statement that runs in the shell**, or the file that `.read` runs. It ended the shell, and undid
+  the open transaction with it.
 - **An archive of the database, to go back to any moment** (point-in-time recovery): `silica server --archive DIR`
   writes there every second what has changed, and `silica restore DIR before.db --until '2027-01-31 09:29:00'` makes a
   database out of it as it was before a wrong `DELETE`, while the server goes on. See
