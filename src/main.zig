@@ -215,6 +215,7 @@ pub const deferred_test = @import("sql/deferred_test.zig");
 pub const sequence_test = @import("sql/sequence_test.zig");
 pub const relation_test = @import("sql/relation_test.zig");
 pub const failure_test = @import("sql/failure_test.zig");
+pub const first_rows_test = @import("sql/first_rows_test.zig");
 pub const foreign_key_test = @import("sql/foreign_key_test.zig");
 pub const open_test = @import("sql/open_test.zig");
 pub const own_cast_test = @import("sql/own_cast_test.zig");

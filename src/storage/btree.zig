@@ -1335,6 +1335,82 @@ pub const Cursor = struct {
         return entry;
     }
 
+    /// Which entries `passForward` and `passBackward` may pass over.
+    pub const Passable = struct {
+        count_max: u64,
+        /// Those with keys from this one on.
+        low: []const u8 = "",
+        /// Those with keys before this one, or null for all.
+        high: ?[]const u8 = null,
+        /// Those with keys that are not longer.
+        key_length_max: usize = std.math.maxInt(usize),
+
+        fn isBetween(self: *const Passable, key: []const u8) bool {
+            if (std.mem.order(u8, key, self.low) == .lt) return false;
+            const high = self.high orelse return true;
+            return std.mem.order(u8, key, high) == .lt;
+        }
+
+        /// How many entries of a leaf there are from `first` on, up to one that is not to be
+        /// passed over. The leaf has `rest` of them in this direction.
+        fn countIn(
+            self: *const Passable,
+            leaf: []const u8,
+            page_size: u32,
+            first: u16,
+            step: enum { forward, backward },
+            rest: u64,
+        ) u16 {
+            const count_max: u16 = @intCast(@min(rest, self.count_max));
+            if (count_max == 0) return 0;
+            const last = if (step == .forward) first + count_max - 1 else first + 1 - count_max;
+            // The keys have an order.
+            const has_all = self.isBetween(readLeafCell(leaf, page_size, first).key) and
+                self.isBetween(readLeafCell(leaf, page_size, last).key);
+            if (has_all and self.key_length_max >= page_size) return count_max;
+            for (0..count_max) |i| {
+                const place = if (step == .forward) first + i else first - i;
+                const key = readLeafCell(leaf, page_size, @intCast(place)).key;
+                if (key.len > self.key_length_max) return @intCast(i);
+                if (!has_all and !self.isBetween(key)) return @intCast(i);
+            }
+            return count_max;
+        }
+    };
+
+    /// Moves forward over entries of the leaf under the cursor, as `read` does, and returns how
+    /// many they were. None if the current one is not to be passed over, or if there is none.
+    pub fn passForward(self: *Cursor, passable: *const Passable) !u64 {
+        while (self.valid and !self.has_leaf) try self.copyLeaf();
+        if (!self.valid) return 0;
+        const page_size = self.tree.pages.page_size;
+        const rest = self.cell_count - self.cell_index;
+        const count = passable.countIn(self.leaf, page_size, self.cell_index, .forward, rest);
+        self.cell_index += count;
+        if (self.cell_index >= self.cell_count) {
+            try self.countLeaf(1);
+            try self.moveForward(getNextLeaf(self.leaf), 0);
+        }
+        return count;
+    }
+
+    /// Like `passForward`, in the direction of `prev`.
+    pub fn passBackward(self: *Cursor, passable: *const Passable) !u64 {
+        if (!self.valid) return 0;
+        const page = try self.tree.pages.view(self.page_id);
+        defer self.tree.pages.release(page);
+        const page_size = self.tree.pages.page_size;
+        const first = self.cell_index;
+        const count = passable.countIn(page.data, page_size, first, .backward, @as(u64, first) + 1);
+        if (count <= first) {
+            self.cell_index -= count;
+        } else {
+            try self.countLeaf(-1);
+            try self.moveBackward(getPrevLeaf(page.data));
+        }
+        return count;
+    }
+
     /// Peek at the current entry without advancing.
     /// Returns null when the cursor is invalid.
     /// Caller owns the returned key and value slices and must free them.
@@ -4622,6 +4698,74 @@ fn readWhileAdding(random: std.Random) !void {
         tree.insert(&key, "added") catch |err| if (err != error.DuplicateKey) return err;
     }
     try std.testing.expectEqual(1000, first_count);
+}
+
+test "a cursor passes over entries as if it had read them" {
+    var prng: std.Random.DefaultPrng = .init(std.testing.random_seed);
+    const random = prng.random();
+    for (0..50) |_| try passEntries(random);
+}
+
+fn passEntries(random: std.Random) !void {
+    const gpa = std.testing.allocator;
+    var fixture: TestPages = undefined;
+    try fixture.init(512, 100);
+    defer fixture.deinit();
+    var tree: BTree = .init(&fixture.pages, try BTree.create(&fixture.pages));
+    const count = random.uintLessThan(u32, 600);
+    // Each has its number and some bytes more.
+    var keys: [600][20]u8 = undefined;
+    var lengths: [600]usize = undefined;
+    for (0..count) |i| {
+        std.mem.writeInt(u32, keys[i][0..4], @intCast(i), .big);
+        @memset(keys[i][4..], 'x');
+        const is_long = random.uintLessThan(u32, 100) == 0;
+        lengths[i] = if (is_long) 20 else random.intRangeAtMost(u32, 4, 9);
+        try tree.insert(keys[i][0..lengths[i]], "value");
+    }
+
+    const low = random.uintLessThan(u32, count + 1);
+    const high = random.intRangeAtMost(u32, low, count);
+    var passable: Cursor.Passable = .{
+        .count_max = 0,
+        .low = if (low < count) keys[low][0..lengths[low]] else "\xff",
+        .high = if (high < count) keys[high][0..lengths[high]] else null,
+        .key_length_max = if (random.boolean()) 9 else 1000,
+    };
+    const is_forward = random.boolean();
+    var cursor: Cursor = .init(gpa, &tree);
+    defer cursor.deinit();
+    if (is_forward) {
+        try cursor.seek(passable.low);
+    } else if (passable.high) |key| {
+        try cursor.seekBefore(key);
+    } else {
+        try cursor.seekLast();
+    }
+    var at: u32 = if (is_forward) low else high;
+    while (true) {
+        if (random.uintLessThan(u32, 4) > 0) {
+            passable.count_max = random.uintLessThan(u32, 100);
+            const passed: u32 = @intCast(if (is_forward)
+                try cursor.passForward(&passable)
+            else
+                try cursor.passBackward(&passable));
+            try std.testing.expect(passed <= passable.count_max);
+            for (0..passed) |i| {
+                const place = if (is_forward) at + i else at - 1 - i;
+                try std.testing.expect(place >= low and place < high);
+                try std.testing.expect(lengths[place] <= passable.key_length_max);
+            }
+            at = if (is_forward) at + passed else at - passed;
+        }
+        const next = try if (is_forward) cursor.next() else cursor.prev();
+        const entry = next orelse break;
+        defer cursor.freeEntry(entry);
+        const place = std.mem.readInt(u32, entry.key[0..4], .big);
+        try std.testing.expectEqual(if (is_forward) at else at - 1, place);
+        at = if (is_forward) at + 1 else at - 1;
+    }
+    try std.testing.expectEqual(if (is_forward) count else 0, at);
 }
 
 test "BTree cursor passes over leaves without rows" {

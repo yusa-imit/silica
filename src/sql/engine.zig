@@ -207,6 +207,7 @@ const constraint_mod = @import("constraint.zig");
 const partition = @import("partition.zig");
 const partition_define = @import("partition_define.zig");
 const partition_route = @import("partition_route.zig");
+const ordered_groups = @import("ordered_groups.zig");
 const partition_scan = @import("partition_scan.zig");
 const partition_write = @import("partition_write.zig");
 const relation = @import("relation.zig");
@@ -953,8 +954,14 @@ pub const OperatorChain = struct {
     outer_row: ?*const executor_mod.Row = null,
     /// How many rows of the next operator are wanted at most, if it is a sort.
     row_goal: ?u64 = null,
+    /// How many of them, the first ones, are only counted.
+    skip_goal: u64 = 0,
     /// About how many sorted rows are wanted, by an operator that can stop before the end.
     sorted_goal: ?u64 = null,
+    /// Which groups the next operator has to give first, if it makes groups.
+    groups_wanted: ?ordered_groups.Wanted = null,
+    /// The order that it gives them in then.
+    groups_order: ?SortOp.SortedBy = null,
     first_rows: ?*FirstRowsOp = null,
     /// What the rows of the next operator have to have, if it can tell which rows have it.
     hint: ?*index_join.Hint = null,
@@ -1526,6 +1533,8 @@ pub const Database = struct {
     /// How many rows of a scan one row costs that an index has found, since it has to be found
     /// by its key.
     pub const index_cost = 4;
+    /// The same for an entry of an index that is only counted.
+    const skip_cost = 0.02;
 
     /// Used for all file, clock, lock and randomness operations. Must outlive the database.
     io: Io,
@@ -4048,6 +4057,13 @@ pub const Database = struct {
             else => ops.row_goal = null, // It can need more rows than it gives.
         }
         if (node.* != .distinct and node.* != .sort) ops.sorted_goal = null;
+        switch (node.*) {
+            .sort => {},
+            .project => |project| if (!ProjectOp.canSkip(project.columns)) {
+                ops.skip_goal = 0;
+            },
+            else => ops.skip_goal = 0,
+        }
         if (ops.hints) |hints| {
             if (hints.of(node)) |hint| ops.hint = hint;
         }
@@ -4868,6 +4884,7 @@ pub const Database = struct {
             // Nobody knows how many rows have no match.
             .join => |join| switch (join.join_type) {
                 .inner => .{ join.left, 2 },
+                .cross => .{ join.left, if (join.is_lateral) 2 else 1 },
                 .left => .{ join.left, 1 },
                 else => return null,
             },
@@ -5045,7 +5062,7 @@ pub const Database = struct {
         return index_search.find(condition);
     }
 
-    const OrderedRows = struct {
+    pub const OrderedRows = struct {
         rows: RowIterator,
         sorted_by: ?SortOp.SortedBy = null,
         /// If they have the order only about, see `nearest_scan.zig`.
@@ -5128,7 +5145,12 @@ pub const Database = struct {
         ) orelse return null;
         const best_cost = if (best) |search| search.row_count * index_cost else table_count;
         const cost = try self.costOf(&arena, scan, &table, ordered.search.index, ops);
-        if (ordered.search.row_count * cost >= @min(best_cost, table_count)) return null;
+        const can_skip = policies == null and self.rowReader().seesAll() and
+            ordered.item_count == items.len and (ordered.search.is_exact or predicate == null);
+        const skip_goal: f64 = @floatFromInt(if (can_skip) ops.skip_goal else 0);
+        const skip_count = @min(skip_goal, ordered.search.row_count);
+        const read_count = ordered.search.row_count - skip_count;
+        if (read_count * cost + skip_count * skip_cost >= @min(best_cost, table_count)) return null;
 
         self.index_scan_count += 1;
         const own = try self.explainIndexScan(
@@ -5144,6 +5166,7 @@ pub const Database = struct {
             ops,
         );
         ops.index_scan.?.entries.direction = ordered.direction;
+        ops.index_scan.?.key_length_max = ordered.whole_max + table_index.row_key_length;
         const readable = if (policies) |rules| try self.readableRows(rules, own) else own;
         const rows = if (ordered.search.is_exact or predicate == null)
             readable
@@ -5568,7 +5591,7 @@ pub const Database = struct {
         return self.projectRows(project, try self.buildIterator(project.input, ops), ops);
     }
 
-    fn projectRows(
+    pub fn projectRows(
         self: *Database,
         project: PlanNode.Project,
         input: RowIterator,
@@ -5596,6 +5619,7 @@ pub const Database = struct {
         const offset_count = try self.evalRowCount(.offset, limit.offset_expr, ops) orelse 0;
         if (limit_count) |count| if (!limit.with_ties) {
             ops.row_goal = count +| offset_count;
+            ops.skip_goal = offset_count;
         };
         const input = try self.buildIterator(limit.input, ops);
 
@@ -5654,11 +5678,13 @@ pub const Database = struct {
             try self.buildOrderedRows(sort.input, sort.order_by, count, wanted, ops)
         else
             null;
+        ops.skip_goal = 0;
+        if (row_goal) |count| ops.groups_wanted = .of(&sort, count);
         const input = if (ordered) |own| own.rows else try self.buildIterator(sort.input, ops);
         const sort_op = try self.operatorOver(SortOp, &.{input});
         sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
         sort_op.row_goal = row_goal;
-        if (ordered) |own| sort_op.sorted_by = own.sorted_by;
+        sort_op.sorted_by = if (ordered) |own| own.sorted_by else ops.groups_order;
         if (ordered) |own| sort_op.enough = own.enough;
         sort_op.catalog = &self.catalog;
         sort_op.kept_as = sort.kept_as;
@@ -5729,13 +5755,20 @@ pub const Database = struct {
         agg: PlanNode.Aggregate,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildFirstRows(agg, ops) orelse
-            try self.buildIterator(agg.input, ops);
+        const wanted = ops.groups_wanted;
+        ops.groups_wanted = null;
+        const ordered = if (wanted) |own| try ordered_groups.open(self, &agg, own, ops) else null;
+        const input = if (ordered) |own|
+            own.rows.rows
+        else
+            try self.buildFirstRows(agg, ops) orelse try self.buildIterator(agg.input, ops);
         const agg_op = try self.operatorOver(AggregateOp, &.{input});
         agg_op.* = AggregateOp.init(self.io, self.allocator, input, agg.group_by, agg.aggregates);
         agg_op.catalog = &self.catalog;
         agg_op.group_names = agg.group_names;
         agg_op.grouping_sets = agg.grouping_sets;
+        if (ordered) |own| agg_op.sorted_places = own.places;
+        if (ordered) |own| ops.groups_order = own.rows.sorted_by;
         ops.aggregate = agg_op;
         return agg_op.iterator();
     }
@@ -6018,7 +6051,17 @@ pub const Database = struct {
         d: PlanNode.Distinct,
         ops: *OperatorChain,
     ) EngineError!RowIterator {
-        const input = try self.buildIterator(d.input, ops);
+        const wanted = ops.groups_wanted;
+        ops.groups_wanted = null;
+        const ordered = if (wanted) |own|
+            try ordered_groups.openDistinct(self, &d, own, ops)
+        else
+            null;
+        if (ordered) |own| ops.groups_order = own.sorted_by;
+        const input = if (ordered) |own|
+            try self.insideOuterRow(own.rows, ops)
+        else
+            try self.buildIterator(d.input, ops);
         const distinct_op = try self.operatorOver(DistinctOp, &.{input});
         distinct_op.* = DistinctOp.init(self.io, self.allocator, input, d.on_exprs);
         distinct_op.catalog = &self.catalog;

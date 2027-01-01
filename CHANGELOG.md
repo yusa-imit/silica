@@ -532,6 +532,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lock_timeout`, and without that none at all. One of them gets the error 40P01 now.
 - **`.separator`, `.nullvalue` and `.prompt` of the shell set something else than was asked**: the texts changed with the
   next line, so that a CSV file had a wrong character between its fields.
+- **`ORDER BY name, id LIMIT 10` could give wrong rows if several names begin with the same 1,000 bytes**, with an index
+  on `(name, id)`. The index has the order of such names only for their first bytes, and the rows were sorted by the
+  names again only as long as the numbers behind them were equal too.
 - **The `WHEN` of a trigger took a list, a range or a `tsvector` of the row for a text.** `NEW.tags @> '{new}'` was the
   error "invalid input syntax for type json", which stopped the INSERT, and `NEW.words @@ '!old'` could be wrong.
 - `DROP EXTENSION ... CASCADE` and `DROP TYPE ... CASCADE` counted an index with an expression and a condition twice, and
@@ -852,6 +855,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `f(value)` took a value of another enum, if it has a label with the same name. Now that function does not exist.
 
 ### Changed
+- **The first page of a long list comes faster, and the later ones too.** With 300,000 orders of 100,000 users:
+  - `GROUP BY` and `DISTINCT` with an ORDER BY and a LIMIT, as in `SELECT user_id, count(*) FROM orders GROUP BY user_id
+    ORDER BY user_id LIMIT 10`, read the first rows of an index, and not all orders (113 ms, now 0.1 ms).
+  - `CROSS JOIN LATERAL (...) ORDER BY ... LIMIT 20` runs the query behind LATERAL for 20 rows, and not for all
+    (1.5 s, now 0.4 ms). `LEFT JOIN LATERAL` did so already.
+  - `OFFSET 200000 LIMIT 10` counts the entries of an index that it leaves out without reading their rows (121 ms, now
+    2 ms), if no other session changes the table.
 - **v2.0.0 does not open a file that this version has changed**, and says that a newer version has written it. It would
   open such a file, and then say that tables do not exist which this version has made or altered. If you may want to go
   back, copy the file before the first change.

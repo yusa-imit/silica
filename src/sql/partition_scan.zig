@@ -389,7 +389,8 @@ const ReadsOther = struct {
     }
 };
 
-/// The rows of one partition in the order of `items`.
+/// The rows of one partition in the order of `items`. All of them: `row_goal` is only a guess if
+/// the rows are for a join or for groups, and then more are needed at times.
 fn openSorted(
     db: *Database,
     arena: *ast.AstArena,
@@ -414,7 +415,6 @@ fn openSorted(
     };
     op.* = .init(db.io, db.allocator, input, items);
     op.catalog = &db.catalog;
-    op.row_goal = row_goal;
     if (ordered) |own| op.sorted_by = own.sorted_by;
     ops.sort = op;
     const explanation = db.explanation orelse return op.iterator();

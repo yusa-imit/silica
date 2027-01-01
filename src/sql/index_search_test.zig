@@ -280,6 +280,11 @@ test "the order of texts that are too long for a key" {
     try session.expect("SELECT id FROM t ORDER BY name DESC LIMIT 3 OFFSET 598", "401;1000;1");
     const query = "SELECT id FROM t WHERE name < 'y' ORDER BY name DESC LIMIT 3";
     try session.expect(query, "1;2;3");
+    // The index has the texts that begin in the same way in an order of their own, and the columns
+    // behind them change nothing about that.
+    try session.run("CREATE INDEX ON t (name, id)");
+    try session.expect("SELECT id FROM t ORDER BY name DESC, id DESC OFFSET 600 LIMIT 3", "1;2;3");
+    try session.expect("SELECT id FROM t ORDER BY name, id LIMIT 4", "0;400;399;398");
 }
 
 test "min and max read one row of an index" {

@@ -603,11 +603,16 @@ fn kindOf(plan: *const PlanNode, ops: *const OperatorChain) ?Kind {
         },
         .aggregate => |aggregate| if (aggregate.grouping_sets != null)
             .grouping_sets
-        else if (aggregate.group_by.len > 0) .hash_aggregate else .aggregate,
+        else if (aggregate.group_by.len == 0)
+            .aggregate
+        else if (ops.aggregate.?.sorted_places.len > 0) .group_aggregate else .hash_aggregate,
         .set_op => |set| if (set.op == .union_all)
             .append
         else if (set.op == .@"union") .hash_aggregate else .set_op,
-        .distinct => |distinct| if (distinct.on_exprs.len > 0) .unique else .hash_aggregate,
+        .distinct => |distinct| if (distinct.on_exprs.len > 0 or ops.groups_order != null)
+            .unique
+        else
+            .hash_aggregate,
         .window => .window_agg,
         .unfold => .project_set,
         .empty => .result,
