@@ -818,7 +818,7 @@ pub const Analyzer = struct {
             .create_index => |s| self.analyzeCreateIndex(&s),
             .drop_index => {},
             .transaction => {},
-            .vacuum, .cluster, .lock => {},
+            .vacuum, .cluster, .lock, .checkpoint, .drop_database => {},
             .analyze => {},
             .create_view => |s| _ = self.analyzeSelect(&s.select),
             .drop_view, .drop_materialized_view, .refresh => {},

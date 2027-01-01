@@ -606,7 +606,8 @@ The comment stays with the object when that gets another name, and goes with it.
   inherits from another one.
 - `SET` of the settings that it begins with. One of them leaves the search path empty until the end of the
   connection, as in PostgreSQL, so `users` is only found as `public.users` there.
-- `ALTER DATABASE name OWNER TO role`, with any name. A file is one database, so `CREATE DATABASE` is an error.
+- `ALTER DATABASE name OWNER TO role`, with any name. A file is one database, so `CREATE DATABASE` is an error, and
+  `DROP DATABASE IF EXISTS` finds no other one.
 
 `pg_dump`, `pg_dumpall` and `pg_restore` work with a server of Silica too, see
 [Backup & Restore](OPERATIONS_GUIDE.md#backup--restore).
@@ -1048,7 +1049,7 @@ WHERE c.email = 'a@b.c';
 
 This finds the customer, then the orders of the customer, and then their items, if `orders (customer_id)` and
 `items (order_id)` have indexes. Silica knows how large the tables are, and guesses how many rows a condition leaves.
-[ANALYZE](#vacuum-analyze-and-cluster) makes these guesses better.
+[ANALYZE](#vacuum-analyze-cluster-and-checkpoint) makes these guesses better.
 
 An outer join stays where it is, and so do the tables of an UPDATE, a DELETE and a MERGE. A query that needs only its
 first rows keeps the order of FROM if that has them first: one with LIMIT and without ORDER BY, or with an ORDER BY that
@@ -2337,7 +2338,7 @@ SELECT enum_range(NULL::status);  -- {open,running,failed,done}
 - A text of the statement beside such a value becomes one. If it is not one of the labels, that is an error,
   also when no row needs it. Spaces and the case of the letters count.
 - An enum cannot be compared with a column of type TEXT or with another enum. `state::text` is the label as a text,
-  and `name::status` makes a value of a text. INSERT and UPDATE do that by themselves.
+  and `name::status` or `status(name)` makes a value of a text. INSERT and UPDATE do that by themselves.
 - Clients of the server get and send these values as texts.
 
 ### Composite Types
@@ -3196,19 +3197,21 @@ REINDEX SCHEMA schema_name;
 REINDEX DATABASE;
 ```
 
-### VACUUM, ANALYZE and CLUSTER
+### VACUUM, ANALYZE, CLUSTER and CHECKPOINT
 
 ```text
 VACUUM [(option, ...)] [table_name [(column_name, ...)], ...];
 ANALYZE [(option, ...)] [table_name [(column_name, ...)], ...];
 CLUSTER [table_name [USING index_name]];
+CHECKPOINT;
 ```
 
 `ANALYZE`, and `VACUUM ANALYZE`, look at 30,000 rows of each table, and say in `pg_stats` what is in its columns: the
 share of NULL, how many different values there are, the common ones, and how the others are spread. See the
 [Operations Guide](OPERATIONS_GUIDE.md#analyze). Otherwise VACUUM and CLUSTER only check the names: the space of
 deleted rows is used again without them, and an index does not order the rows of its table. VACUUM cannot run in a
-transaction, as in PostgreSQL.
+transaction, as in PostgreSQL. `CHECKPOINT` moves a log that has become long into the file of the database, which
+Silica also does by itself. It needs the role `pg_checkpoint`.
 
 ---
 
@@ -4367,7 +4370,7 @@ sees its own changes there.
 | `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
 | `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
-| `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-and-cluster) has found out. The columns that count reads and writes are NULL |
+| `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out. The columns that count reads and writes are NULL |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions |
 
 Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its

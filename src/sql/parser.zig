@@ -987,6 +987,7 @@ pub const Parser = struct {
         }
         if (self.matchWord("COMMENT")) return self.parseComment();
         if (self.matchWord("REFRESH")) return .{ .refresh = try self.parseRefresh() };
+        if (self.matchWord("CHECKPOINT")) return .checkpoint;
         if (self.matchWord("CLUSTER")) return .{ .cluster = try maintenance.parseCluster(self) };
         if (self.matchWord("LOCK")) return .{ .lock = try maintenance.parseLock(self) };
         if (self.matchWord("CALL")) return .{ .call = try own_function.parseCall(self) };
@@ -2843,7 +2844,7 @@ pub const Parser = struct {
         }
         if (self.matchWord("schema")) return .{ .schema = try schema_mod.parseCreate(self) };
         if (self.matchWord("sequence")) return self.parseCreateSequence();
-        if (self.matchWord("database")) return self.failDatabase(.create);
+        if (self.matchWord("database")) return self.failCreateDatabase();
         if (self.matchWord("extension")) return .{ .extension = try extension.parseCreate(self) };
 
         try self.addError(
@@ -3358,6 +3359,42 @@ pub const Parser = struct {
         const is_bits = if (kind) |own| own.isBits() else false;
         if (is_bits or (kind != .money and args[0].* != .string_literal)) return null;
         return .{ .expr = args[0], .target_type = data_type, .modifier = modifier };
+    }
+
+    /// `mood('ok')` for an enum, or `price(5)` for a domain. Null if the call names no such type.
+    /// `name` is that of a function, and begins at `start`, where its schema can stand.
+    fn castToOwnType(
+        self: *Parser,
+        start: Token,
+        name_token: Token,
+        name: []const u8,
+        arg: *const ast.Expr,
+    ) Error!?*const ast.Expr {
+        if (own_function.isBuiltin(name)) return null;
+        const catalog = self.catalog orelse {
+            self.names_own_type = true; // The statement is read again with the types.
+            return null;
+        };
+        const has_schema = name_token.start != start.start;
+        const own = self.nameOf(name_token);
+        const full = if (has_schema) name else try schema_mod.find(self, .type, own);
+        const found = findOwnType(catalog, full) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Whoever uses the type says what is wrong with it.
+            else => return null,
+        } orelse return null;
+        if (found.data_type != .type_enum and found.modifier.domain == null) return null;
+        if (!has_schema and full.ptr != own.ptr) try self.noteFound(start, full);
+        if (self.parts) |parts| {
+            var whole = start;
+            whole.len = name_token.start + name_token.len - start.start;
+            try parts.types.append(parts.gpa, .{ .text = full, .token = whole });
+        }
+        return try self.arena.create(ast.Expr, .{ .cast = .{
+            .expr = arg,
+            .target_type = found.data_type,
+            .modifier = found.modifier,
+        } });
     }
 
     /// The types that can also be written as a function, such as `date(at)`.
@@ -4265,7 +4302,7 @@ pub const Parser = struct {
         if (self.matchWord("schema")) {
             return .{ .schema = .{ .drop = try self.parseDropped(.other) } };
         }
-        if (self.matchWord("database")) return self.failDatabase(.drop);
+        if (self.matchWord("database")) return self.parseDropDatabase();
         try self.addError(
             self.peek(),
             "expected TABLE, VIEW, INDEX, SEQUENCE, TYPE, DOMAIN, FUNCTION, TRIGGER, ROLE, " ++
@@ -4274,22 +4311,31 @@ pub const Parser = struct {
         return error.ParseFailed;
     }
 
-    /// Behind CREATE DATABASE or DROP DATABASE. A file has one database from the start.
-    fn failDatabase(self: *Parser, what: enum { create, drop }) Error {
-        if (what == .drop) _ = try self.matchIfExists();
+    /// Behind CREATE DATABASE. A file has one database from the start.
+    fn failCreateDatabase(self: *Parser) Error {
         const token = self.peek();
         const name = try self.expectIdentifier();
-        const is_own = std.mem.eql(u8, name, privilege.own_name);
-        return switch (what) {
-            .create => if (is_own)
-                self.refuse(token, "42P04", "database \"{s}\" already exists", .{name})
-            else
-                self.refuse(token, "0A000", "a file has only one database", .{}),
-            .drop => if (is_own)
-                self.refuse(token, "55006", "cannot drop the currently open database", .{})
-            else
-                self.refuse(token, "3D000", "database \"{s}\" does not exist", .{name}),
-        };
+        if (std.mem.eql(u8, name, privilege.own_name)) {
+            return self.refuse(token, "42P04", "database \"{s}\" already exists", .{name});
+        }
+        return self.refuse(token, "0A000", "a file has only one database", .{});
+    }
+
+    /// Behind DROP DATABASE.
+    fn parseDropDatabase(self: *Parser) Error!ast.Stmt {
+        const may_be_missing = try self.matchIfExists();
+        const token = self.peek();
+        const name = try self.expectIdentifier();
+        if (self.match(.kw_with) or self.check(.left_paren)) {
+            _ = try self.expect(.left_paren);
+            try self.expectWord("FORCE");
+            _ = try self.expect(.right_paren);
+        }
+        if (std.mem.eql(u8, name, privilege.own_name)) {
+            return self.refuse(token, "55006", "cannot drop the currently open database", .{});
+        }
+        if (may_be_missing) return .{ .drop_database = name };
+        return self.refuse(token, "3D000", "database \"{s}\" does not exist", .{name});
     }
 
     fn parseTruncate(self: *Parser) Error!ast.TruncateStmt {
@@ -7575,7 +7621,8 @@ pub const Parser = struct {
             return json_constructor.parse(self, start, constructor);
         }
         const name = try self.expectCalled();
-        const is_quoted = self.tokens[self.pos - 1].type == .quoted_identifier;
+        const name_token = self.tokens[self.pos - 1];
+        const is_quoted = name_token.type == .quoted_identifier;
         if (!is_quoted and quantifiers.has(name)) {
             const text = "ANY and ALL are not supported behind this operator";
             return self.refuse(start, "0A000", text, .{});
@@ -7714,6 +7761,17 @@ pub const Parser = struct {
         if (is_plain and own.function == null) if (castNamed(name, call_args)) |named| {
             return self.arena.create(ast.Expr, .{ .cast = named });
         };
+        if (is_plain and call_args.len == 1) {
+            const arg = call_args[0];
+            // As in PostgreSQL, a type comes before a function for a text without a type.
+            const is_called = own.function != null and own.function.?.takesCount(1) and
+                arg.* != .string_literal;
+            const conversion = if (is_called)
+                null
+            else
+                try self.castToOwnType(start, name_token, name, arg);
+            if (conversion) |expr| return expr;
+        }
         const call = try set_function.standardCall(a, .{
             .name = if (own.function == null) try extension.nameInParser(self, name) else name,
             .args = call_args,

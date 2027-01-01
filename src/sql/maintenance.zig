@@ -10,6 +10,8 @@ const analyze_mod = @import("analyze.zig");
 const ast = @import("ast.zig");
 const Database = @import("engine.zig").Database;
 const EngineError = @import("engine.zig").EngineError;
+const storageError = @import("engine.zig").storageError;
+const notice = @import("notice.zig");
 const Parser = @import("parser.zig").Parser;
 const partition = @import("partition.zig");
 const Error = Parser.Error;
@@ -199,6 +201,20 @@ fn checkTable(db: *Database, wanted: *const ast.MaintainedTable) EngineError!voi
 }
 
 /// Refuses a statement inside a transaction of the user.
+/// Every commit is on the disk when it returns, also those of sessions that do not wait for it, and
+/// a log that has become long is in the file of the pages.
+pub fn checkpoint(db: *Database) EngineError!void {
+    const store = &db.storage.store;
+    store.sync(db.io) catch |err| return storageError(err);
+    store.write_back_log(db.io);
+}
+
+/// DROP DATABASE IF EXISTS for one that is not there.
+pub fn dropMissingDatabase(db: *Database, name: []const u8) EngineError!void {
+    try checkAlone(db, "DROP DATABASE");
+    try notice.skip(db, "00000", "database \"{s}\" does not exist", .{name});
+}
+
 pub fn checkAlone(db: *Database, comptime statement: []const u8) EngineError!void {
     const txn = &(db.current_txn orelse return);
     if (txn.is_implicit) return;

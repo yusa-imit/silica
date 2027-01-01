@@ -269,6 +269,10 @@ test "the statements that maintain tables" {
     try expectAnswers("maintenance");
 }
 
+test "the name of an enum or a domain is a cast where no function has it" {
+    try expectAnswers("type_call");
+}
+
 test "what GRANT gives and REVOKE takes" {
     try expectAnswers("grant");
 }

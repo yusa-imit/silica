@@ -588,7 +588,7 @@ pub fn rowError(err: executor_mod.ExecError) EngineError {
 }
 
 /// The error of a statement for an error of the pages.
-fn storageError(err: anyerror) EngineError {
+pub fn storageError(err: anyerror) EngineError {
     return switch (err) {
         error.OutOfMemory => EngineError.OutOfMemory,
         error.NotLeader => EngineError.NotLeader,
@@ -3535,7 +3535,7 @@ pub const Database = struct {
                 .all, .temporary => if (self.catalog.temporary.mark == null) .none else .write,
             },
             .vacuum => |*vacuum| if (vacuum.analyzes) .write else .read,
-            .cluster => .read,
+            .cluster, .checkpoint, .drop_database => .read,
             .lock => |*lock| switch (lock.mode) {
                 .nobody => .read,
                 .writers => if (lock.is_nowait) .lock_now else .lock,
@@ -9449,6 +9449,14 @@ pub const Database = struct {
             .analyze => |*analyze| {
                 try maintenance.analyze(self, analyze.tables, "analyze");
                 return .{ .message = "ANALYZE" };
+            },
+            .checkpoint => {
+                try maintenance.checkpoint(self);
+                return .{ .message = "CHECKPOINT" };
+            },
+            .drop_database => |name| {
+                try maintenance.dropMissingDatabase(self, name);
+                return .{ .message = "DROP DATABASE" };
             },
             .cluster => |*cluster| {
                 try maintenance.cluster(self, cluster);
