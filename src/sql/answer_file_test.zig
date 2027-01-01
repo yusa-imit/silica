@@ -1049,6 +1049,10 @@ test "amounts of money have the answers of PostgreSQL" {
     try expectAnswers("money");
 }
 
+test "places in the log have the answers of PostgreSQL" {
+    try expectAnswers("log_place");
+}
+
 test "points have the answers of PostgreSQL" {
     try expectAnswers("point");
 }

@@ -199,6 +199,15 @@ pub fn startTime(db: *Database, _: Allocator, _: []const Value) EvalError!Value 
     return .{ .timestamptz = db.storage.usage.opened_at };
 }
 
+/// `pg_stat_get_db_numbackends(database)`. There is one database.
+pub fn sessionCount(db: *Database, arena: Allocator, _: []const Value) EvalError!Value {
+    var count: i64 = 0;
+    for (try db.storage.advisory_locks.activities(db.io, arena)) |*doing| {
+        count += @intFromBool(doing.facts.kind != .server);
+    }
+    return .{ .integer = count };
+}
+
 /// `pg_stat_reset()`
 pub fn reset(db: *Database, _: Allocator, _: []const Value) EvalError!Value {
     const asker = access.Asker.ofRole(db, db.chosen_user) catch |err|

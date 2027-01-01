@@ -112,6 +112,21 @@ test "commits in a WAL file count without wal_mode too" {
     }
 }
 
+test "the files of the log can be seen" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var db = try Database.open(io, allocator, try fixture.path("test.db"), .{});
+    defer db.close();
+    try exec(&db, "CREATE TABLE t (id INTEGER)");
+    try exec(&db, "INSERT INTO t SELECT 1 FROM pg_ls_waldir() WHERE name <> '' AND size > 0 " ++
+        "AND now() - modification < INTERVAL '1 h' LIMIT 1");
+    try expectRowCount(1, &db);
+    var other = try Database.open(io, allocator, ":memory:", .{});
+    defer other.close();
+    try exec(&other, "CREATE TABLE t AS SELECT * FROM pg_ls_waldir()");
+    try expectRowCount(0, &other);
+}
+
 test "a symbolic link to a database finds its WAL file" {
     // Windows allows links only to administrators.
     if (@import("builtin").os.tag == .windows) return error.SkipZigTest;

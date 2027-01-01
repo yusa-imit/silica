@@ -57,7 +57,8 @@ const Part = parts_mod.Head;
 const Pages = silica.pages.Pages;
 const Parts = parts_mod.Parts;
 const Position = synod.host.Position;
-const Quorum = silica.quorum.Quorum;
+const quorum_mod = silica.quorum;
+const Quorum = quorum_mod.Quorum;
 const StateMachine = synod.interfaces.StateMachine;
 const Storage = silica.storage.Storage;
 const Term = synod.types.Term;
@@ -176,6 +177,8 @@ pub const Group = struct {
     pending: std.Deque(*Pending) = .empty,
     /// The last commit in the database.
     committed: Position,
+    /// When that came into it, in microseconds since 1970. 0 if it was there at the start.
+    applied_at: std.atomic.Value(i64) = .init(0),
     /// The last record of the log that this server has, `committed` or a part after it.
     has: Position,
     parts: Parts,
@@ -486,7 +489,20 @@ pub const Group = struct {
             .awaitNewest = awaitNewest,
             .begin = begin,
             .commit = commit,
+            .look = look,
         } };
+    }
+
+    fn look(context: *anyopaque, arena: Allocator) Allocator.Error!quorum_mod.State {
+        const self: *Group = @ptrCast(@alignCast(context));
+        const node = self.host.status_now().node;
+        const applied_at = self.applied_at.load(.monotonic);
+        return .{
+            .servers = try self.viewServers(arena),
+            .log_index = @backingInt(node.last_index),
+            .applied_index = @backingInt(node.applied_index),
+            .applied_at = if (applied_at == 0) null else applied_at,
+        };
     }
 
     /// Whether this server takes changes.
@@ -767,27 +783,8 @@ pub const Group = struct {
 
     // ── The servers of the group ───────────────
 
-    /// A server of the group, as this one sees it.
-    pub const ServerView = struct {
-        id: u32,
-        address: []const u8,
-        role: enum { leader, follower },
-        membership: synod.group.Membership,
-        is_this: bool,
-        /// Whether it has said something within `raft-timeout`. Only the leader hears from all.
-        is_there: ?bool,
-        /// How much of the log it has on its disk.
-        log_index: ?u64,
-    };
-
-    pub const ServersBuffer = [nodes_max]ServerView;
-
-    /// All servers. `arena` gets the addresses.
-    pub fn viewServers(
-        self: *Group,
-        arena: Allocator,
-        buffer: *ServersBuffer,
-    ) error{OutOfMemory}![]ServerView {
+    /// All servers, as this one sees them.
+    pub fn viewServers(self: *Group, arena: Allocator) Allocator.Error![]quorum_mod.Server {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const servers = &self.servers;
@@ -796,14 +793,18 @@ pub const Group = struct {
         const leader = servers.leader();
         const nodes = servers.nodes.all();
         const own_index = @backingInt(self.host.status_now().node.last_index);
-        for (nodes, buffer[0..nodes.len]) |*node, *view| {
+        const views = try arena.alloc(quorum_mod.Server, nodes.len);
+        for (nodes, views) |*node, *view| {
             const is_this = node.id == servers.id;
             view.* = .{
                 .id = node.id,
-                .address = try std.fmt.allocPrint(arena, "{s}:{d}", .{ node.host, node.port }),
-                .role = if (node == leader) .leader else .follower,
-                .membership = servers.membership_of(node),
+                .host = try arena.dupe(u8, node.host),
+                .port = node.port,
                 .is_this = is_this,
+                .is_leader = node == leader,
+                .membership = switch (servers.membership_of(node)) {
+                    inline else => |membership| @field(quorum_mod.Membership, @tagName(membership)),
+                },
                 .is_there = if (is_this) true else null,
                 .log_index = if (is_this) own_index else null,
             };
@@ -812,7 +813,7 @@ pub const Group = struct {
                 view.log_index = other.matched_index;
             };
         }
-        return buffer[0..nodes.len];
+        return views;
     }
 
     pub const ChangeError = synod.group.ChangeError || error{
@@ -1062,6 +1063,7 @@ pub const Group = struct {
 
     fn noteCommit(self: *Group, at: Position) StateMachine.ApplyError!void {
         self.committed = at;
+        self.applied_at.store(Io.Clock.real.now(self.io).toMicroseconds(), .monotonic);
         self.has = at;
         self.parts.noteCommit();
         if (self.storage.store.is_write_back_due()) self.log_is_long.set(self.io);

@@ -69,6 +69,7 @@ const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
 const mac_address = @import("mac_address.zig");
+const log_place = @import("log_place.zig");
 const money = @import("money.zig");
 const point = @import("point.zig");
 const network_function = @import("network_function.zig");
@@ -1729,6 +1730,7 @@ noinline fn evalOperands(
     if (try mac_address.apply(gpa, op, left.value, right.value)) |value| return value;
     if (try money.apply(gpa, op, left.value, right.value)) |value| return value;
     if (try point.apply(gpa, op, left.value, right.value)) |value| return value;
+    if (try log_place.apply(gpa, op, left.value, right.value)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         return try hstore_function.apply(gpa, op, left.value, right.value) orelse
             missingOperator(op, left.value, right.value);
@@ -3291,16 +3293,18 @@ pub fn takesArguments(name: []const u8, count: usize) ?bool {
     return count >= least and count <= most;
 }
 
-/// Says which type the only argument of `age` has, without today.
-noinline fn noAge(
+/// `age` of something that is no moment. Of the number of a transaction, it says how near the end
+/// of these numbers is. Here they do not end.
+noinline fn otherAge(
     io: Io,
     gpa: Allocator,
     args: []const *const ast.Expr,
     row: *const Row,
     catalog: ?*Catalog,
-) EvalError {
+) EvalError!Value {
     const value = try evalExpr(io, gpa, args[0], row, catalog);
     defer value.free(gpa);
+    if (value == .integer) return .{ .integer = 0 };
     const err: EvalError = error.TypeError;
     return call_failure.tellOf(err, gpa, "age", args, &.{value});
 }
@@ -3320,7 +3324,7 @@ fn evalBuiltin(
             const today: ast.Expr = .{ .function_call = .{ .name = "current_date", .args = &.{} } };
             const args = [_]*const ast.Expr{ &today, fc.args[0] };
             return evalNamed(io, allocator, fc.name, function, &args, row, catalog) catch |err|
-                if (err == error.TypeError) noAge(io, allocator, fc.args, row, catalog) else err;
+                if (err == error.TypeError) otherAge(io, allocator, fc.args, row, catalog) else err;
         }
         return evalNamed(io, allocator, fc.name, function, fc.args, row, catalog);
     }

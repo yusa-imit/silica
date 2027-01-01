@@ -7,6 +7,7 @@ const assert = std.debug.assert;
 const cast = @import("cast.zig");
 const catalog = @import("catalog.zig");
 const ColumnInfo = catalog.ColumnInfo;
+const extended = @import("extended.zig");
 const ObjectType = catalog.ObjectType;
 const Target = cast.Target;
 const TypeModifier = catalog.TypeModifier;
@@ -37,6 +38,8 @@ pub const Table = struct {
             .pg_stat_archiver,
             .pg_stat_bgwriter,
             .pg_stat_database,
+            .pg_stat_replication,
+            .pg_stat_wal_receiver,
             .pg_stats,
             .pg_timezone_abbrevs,
             .pg_timezone_names,
@@ -99,6 +102,7 @@ fn typeNamed(comptime name: []const u8) Target {
         .int8 => .{ .column_type = .integer },
         .interval => .{ .column_type = .interval },
         .name => .{ .column_type = .text, .modifier = .{ .precision = TypeModifier.name } },
+        .pg_lsn => extended.Kind.pg_lsn.target(0),
         .text => .{ .column_type = .text },
         .timestamptz => .{ .column_type = .timestamptz },
     };
@@ -116,6 +120,7 @@ const PlainType = enum {
     int8,
     interval,
     name,
+    pg_lsn,
     text,
     timestamptz,
 };
@@ -201,6 +206,8 @@ pub const Id = enum {
     pg_stat_archiver,
     pg_stat_bgwriter,
     pg_stat_database,
+    pg_stat_replication,
+    pg_stat_wal_receiver,
     pg_stats,
     pg_timezone_abbrevs,
     pg_timezone_names,
@@ -259,7 +266,7 @@ pub const tables = [_]Table{
         \\relpersistence char, relkind char, relnatts int2, relchecks int2, relhasrules bool,
         \\relhastriggers bool, relhassubclass bool, relrowsecurity bool,
         \\relforcerowsecurity bool, relispopulated bool, relreplident char, relispartition bool,
-        \\relrewrite oid, relfrozenxid oid, relminmxid oid, relacl text[]?, reloptions text[]?,
+        \\relrewrite oid, relfrozenxid xid, relminmxid xid, relacl text[]?, reloptions text[]?,
         \\relpartbound text?
     ),
     .of(.pg_collation, 3456,
@@ -281,8 +288,8 @@ pub const tables = [_]Table{
     ),
     .of(.pg_database, 1262,
         \\oid oid, datname name, datdba oid, encoding int4, datlocprovider char,
-        \\datistemplate bool, datallowconn bool, datconnlimit int4, datfrozenxid oid,
-        \\datminmxid oid, dattablespace oid, datcollate text, datctype text, daticulocale text?,
+        \\datistemplate bool, datallowconn bool, datconnlimit int4, datfrozenxid xid,
+        \\datminmxid xid, dattablespace oid, datcollate text, datctype text, daticulocale text?,
         \\daticurules text?, datcollversion text?, datacl text[]?
     ),
     .of(.pg_db_role_setting, 2964,
@@ -418,13 +425,13 @@ pub const tables = [_]Table{
         \\stxstattarget int4, stxkeys int2vector, stxkind char[], stxexprs text?
     ),
     .of(.pg_subscription, 6100,
-        \\oid oid, subdbid oid, subskiplsn text, subname name, subowner oid, subenabled bool,
+        \\oid oid, subdbid oid, subskiplsn pg_lsn, subname name, subowner oid, subenabled bool,
         \\subbinary bool, substream char, subtwophasestate char, subdisableonerr bool,
         \\subpasswordrequired bool, subrunasowner bool, subconninfo text, subslotname name?,
         \\subsynccommit text, subpublications text[], suborigin text?
     ),
     .of(.pg_subscription_rel, 6102,
-        \\srsubid oid, srrelid oid, srsubstate char, srsublsn text?
+        \\srsubid oid, srrelid oid, srsubstate char, srsublsn pg_lsn?
     ),
     .of(.pg_tablespace, 1213,
         \\oid oid, spcname name, spcowner oid, spcacl text[]?, spcoptions text[]?
@@ -532,6 +539,20 @@ pub const tables = [_]Table{
         \\session_time float8?, active_time float8?, idle_in_transaction_time float8?,
         \\sessions int8?, sessions_abandoned int8?, sessions_fatal int8?, sessions_killed int8?,
         \\stats_reset timestamptz?
+    ),
+    .of(.pg_stat_replication, 12227,
+        \\pid int4?, usesysid oid?, usename name?, application_name text?, client_addr inet?,
+        \\client_hostname text?, client_port int4?, backend_start timestamptz?, backend_xmin xid?,
+        \\state text?, sent_lsn pg_lsn?, write_lsn pg_lsn?, flush_lsn pg_lsn?, replay_lsn pg_lsn?,
+        \\write_lag interval?, flush_lag interval?, replay_lag interval?, sync_priority int4?,
+        \\sync_state text?, reply_time timestamptz?
+    ),
+    .of(.pg_stat_wal_receiver, 12236,
+        \\pid int4?, status text?, receive_start_lsn pg_lsn?, receive_start_tli int4?,
+        \\written_lsn pg_lsn?, flushed_lsn pg_lsn?, received_tli int4?,
+        \\last_msg_send_time timestamptz?, last_msg_receipt_time timestamptz?,
+        \\latest_end_lsn pg_lsn?, latest_end_time timestamptz?, slot_name text?,
+        \\sender_host text?, sender_port int4?, conninfo text?
     ),
     .of(.pg_stats, 12053,
         \\schemaname name?, tablename name?, attname name?, inherited bool?, null_frac float4?,

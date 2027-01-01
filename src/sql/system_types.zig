@@ -162,6 +162,7 @@ pub const cidr = 650;
 pub const point = 600;
 pub const macaddr8 = 774;
 pub const money = 790;
+pub const pg_lsn = 3220;
 pub const macaddr = 829;
 pub const float4 = 700;
 pub const float8 = 701;
@@ -209,6 +210,7 @@ pub const types = [_]Type{
     .of(point, "point", "point", 16, 'G', 1017, 'd'),
     .of(macaddr8, "macaddr8", "macaddr8", 8, 'U', 775, 'i'),
     .of(money, "money", "money", 8, 'N', 791, 'd'),
+    .of(pg_lsn, "pg_lsn", "pg_lsn", 8, 'U', 3221, 'd'),
     .of(macaddr, "macaddr", "macaddr", 6, 'U', 1040, 'i'),
     .of(inet, "inet", "inet", -1, 'I', 1041, 'i'),
     .of(bpchar, "bpchar", "character", -1, 'S', 1014, 'i'),

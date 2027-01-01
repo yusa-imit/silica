@@ -249,6 +249,8 @@ fn runAll(self: *Test) !void {
         try self.awaitValue(id, "SELECT string_agg(v, ' ') FROM t", "two three four five");
     }
 
+    try expectShownInViews(self);
+
     try changeMuch(self);
 
     _ = try self.run(1, "LISTEN x; NOTIFY x, 'y'");
@@ -290,6 +292,26 @@ fn runAll(self: *Test) !void {
         try self.awaitValue(id, "SELECT count(*) FROM t", "6");
         const rows = try self.run(id, "RAFT STATUS");
         if (rows.len != 3) return error.WrongServers;
+    }
+}
+
+/// Programs that watch servers of PostgreSQL find those of a group in its views. Server 1 leads.
+fn expectShownInViews(self: *Test) !void {
+    const followers = "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' " ++
+        "AND sync_state = 'quorum' AND client_port > 0 " ++
+        "AND pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) = 0";
+    try self.awaitValue(1, followers, "2");
+    try self.awaitValue(1, "SELECT count(*) FROM pg_stat_wal_receiver", "0");
+    try self.awaitValue(1, "SELECT count(pg_last_wal_replay_lsn())", "0");
+    const receiver = "SELECT count(*) FROM pg_stat_wal_receiver WHERE status = 'streaming' " ++
+        "AND flushed_lsn = pg_last_wal_receive_lsn() AND flushed_lsn = pg_last_wal_replay_lsn()";
+    const age = "SELECT now() - pg_last_xact_replay_timestamp() BETWEEN '-1 min' AND '5 min'";
+    for ([_]u32{ 2, 3 }) |id| {
+        try self.awaitValue(id, receiver, "1");
+        try self.awaitValue(id, age, "t");
+        try self.awaitValue(id, "SELECT pg_is_wal_replay_paused()", "f");
+        try self.awaitValue(id, "SELECT count(*) FROM pg_stat_replication", "0");
+        try self.expectFailure(id, "55000", "SELECT pg_current_wal_lsn()");
     }
 }
 
