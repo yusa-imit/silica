@@ -114,6 +114,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         .rows = input_check.errorRows,
     } },
     .{ "pg_listening_channels", channel.listening_function },
+    .{ "pg_ls_waldir", @import("replication_rows.zig").files_function },
     .{ "pg_options_to_table", Function{
         .columns = &.{ "option_name", "option_value" },
         .types = &.{ .{ .column_type = .text }, .{ .column_type = .text } },

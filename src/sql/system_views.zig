@@ -236,6 +236,52 @@ const own = [_]View.Entry{
         \\FROM pg_stat_activity
         \\WHERE client_port IS NOT NULL
     ),
+    View.of("pg_stat_wal",
+        \\wal_records, wal_fpi, wal_bytes, wal_buffers_full, wal_write, wal_sync, wal_write_time,
+        \\wal_sync_time, stats_reset
+    ,
+        \\SELECT NULL::bigint, NULL::bigint, NULL::numeric, NULL::bigint, NULL::bigint,
+        \\    NULL::bigint, NULL::float8, NULL::float8, stats_reset
+        \\FROM pg_stat_bgwriter
+    ),
+    View.empty("pg_stat_io",
+        \\backend_type text, object text, context text, reads int8, read_time float8, writes int8,
+        \\write_time float8, writebacks int8, writeback_time float8, extends int8,
+        \\extend_time float8, op_bytes int8, hits int8, evictions int8, reuses int8, fsyncs int8,
+        \\fsync_time float8, stats_reset timestamptz
+    ),
+    View.empty("pg_stat_slru",
+        \\name text, blks_zeroed int8, blks_hit int8, blks_read int8, blks_written int8,
+        \\blks_exists int8, flushes int8, truncates int8, stats_reset timestamptz
+    ),
+    View.empty("pg_hba_file_rules",
+        \\rule_number int4, file_name text, line_number int4, type text, database text[],
+        \\user_name text[], address text, netmask text, auth_method text, options text[],
+        \\error text
+    ),
+    View.empty("pg_replication_slots",
+        \\slot_name name, plugin name, slot_type text, datoid oid, database name, temporary bool,
+        \\active bool, active_pid int4, xmin xid, catalog_xmin xid, restart_lsn pg_lsn,
+        \\confirmed_flush_lsn pg_lsn, wal_status text, safe_wal_size int8, two_phase bool,
+        \\conflicting bool
+    ),
+    View.empty("pg_stat_replication_slots",
+        \\slot_name text, spill_txns int8, spill_count int8, spill_bytes int8, stream_txns int8,
+        \\stream_count int8, stream_bytes int8, total_txns int8, total_bytes int8,
+        \\stats_reset timestamptz
+    ),
+    View.empty("pg_replication_origin_status",
+        \\local_id oid, external_id text, remote_lsn pg_lsn, local_lsn pg_lsn
+    ),
+    View.empty("pg_stat_subscription",
+        \\subid oid, subname name, pid int4, leader_pid int4, relid oid, received_lsn pg_lsn,
+        \\last_msg_send_time timestamptz, last_msg_receipt_time timestamptz,
+        \\latest_end_lsn pg_lsn, latest_end_time timestamptz
+    ),
+    View.empty("pg_stat_subscription_stats",
+        \\subid oid, subname name, apply_error_count int8, sync_error_count int8,
+        \\stats_reset timestamptz
+    ),
     View.empty("pg_prepared_xacts",
         \\transaction xid, gid text, prepared timestamptz, owner name, database name
     ),

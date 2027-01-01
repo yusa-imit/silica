@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Programs that watch servers of PostgreSQL see the servers of a group**: `pg_stat_replication` says which of them the
+  leader hears from and how far each is, and `pg_stat_wal_receiver` and `pg_last_wal_replay_lsn()` do so on the others.
+  New is the type `pg_lsn` for a place in the log, which counts commits, with `pg_current_wal_lsn()` and
+  `pg_wal_lsn_diff(a, b)`. They were errors. See [Watching the Servers](docs/THREE_SERVERS.md#watching-the-servers).
 - **What statements read and change is counted**: `pg_stat_user_tables` and `pg_stat_user_indexes` say how often a table
   was read from end to end and which indexes nobody uses, and the new `pg_stat_database`, `pg_stat_bgwriter` and
   `pg_stat_archiver` how many transactions there were, how often the cache had a page, and how far the archive is. The

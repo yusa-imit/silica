@@ -1335,7 +1335,12 @@ const LostLead = struct {
             .awaitNewest = awaitNewest,
             .begin = begin,
             .commit = commit,
+            .look = look,
         } };
+    }
+
+    fn look(_: *anyopaque, _: std.mem.Allocator) std.mem.Allocator.Error!silica.quorum.State {
+        return .{ .servers = &.{}, .log_index = 0, .applied_index = 0, .applied_at = null };
     }
 
     fn leads(context: *anyopaque) bool {

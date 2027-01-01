@@ -10,7 +10,55 @@
 const std = @import("std");
 const strata = @import("strata");
 
+const Allocator = std.mem.Allocator;
 const Transaction = strata.store.Transaction;
+
+/// A server of the group, as the one that is asked sees it.
+pub const Server = struct {
+    id: u32,
+    host: []const u8,
+    port: u16,
+    is_this: bool,
+    is_leader: bool,
+    membership: Membership,
+    /// Whether it has said something lately. Only the leader hears from all.
+    is_there: ?bool,
+    /// How much of the log it has on its disk.
+    log_index: ?u64,
+};
+
+pub const Membership = enum {
+    /// It has a vote, and the group can go on with it in the place of another one.
+    voter,
+    /// It gets the data, and becomes a voter when it has caught up.
+    joining,
+    /// The others are about to do without it.
+    leaving,
+};
+
+/// What this server knows of the group.
+pub const State = struct {
+    servers: []const Server,
+    /// How much of the log it has, and how much of that is in its database.
+    log_index: u64,
+    applied_index: u64,
+    /// When the last commit came into the database, in microseconds since 1970. Null if none has
+    /// since this server was started.
+    applied_at: ?i64,
+
+    /// Null while there is none that this server knows of.
+    pub fn leader(self: *const State) ?*const Server {
+        return for (self.servers) |*server| {
+            if (server.is_leader) break server;
+        } else null;
+    }
+
+    /// Whether it is this server.
+    pub fn leads(self: *const State) bool {
+        const server = self.leader() orelse return false;
+        return server.is_this;
+    }
+};
 
 pub const Quorum = struct {
     context: *anyopaque,
@@ -39,6 +87,7 @@ pub const Quorum = struct {
         awaitNewest: *const fn (*anyopaque) Error!void,
         begin: *const fn (*anyopaque) Error!u64,
         commit: *const fn (*anyopaque, *Transaction, u64) Error!Outcome,
+        look: *const fn (*anyopaque, Allocator) Allocator.Error!State,
     };
 
     /// Whether this server may change data now. Costs next to nothing.
@@ -64,5 +113,10 @@ pub const Quorum = struct {
     /// on top of it meanwhile, which is lost with it.
     pub fn commit(self: Quorum, transaction: *Transaction, token: u64) Error!Outcome {
         return self.vtable.commit(self.context, transaction, token);
+    }
+
+    /// For views and functions about the group.
+    pub fn look(self: Quorum, arena: Allocator) Allocator.Error!State {
+        return self.vtable.look(self.context, arena);
     }
 };

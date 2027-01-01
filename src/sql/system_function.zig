@@ -34,6 +34,7 @@ const Span = @import("stability.zig").Span;
 const system_catalog = @import("system_catalog.zig");
 const system_tables = @import("system_tables.zig");
 const input_check = @import("input_check.zig");
+const log_place = @import("log_place.zig");
 const instead_of = @import("instead_of.zig");
 const interrupt = @import("interrupt.zig");
 const Network = @import("network.zig").Network;
@@ -43,6 +44,7 @@ const partition_system = @import("partition_system.zig");
 const record_mod = @import("record.zig");
 const privilege_function = @import("privilege_function.zig");
 const random_function = @import("random_function.zig");
+const replication_rows = @import("replication_rows.zig");
 const object_names = @import("object_names.zig");
 const operator_function = @import("operator_function.zig");
 const Schema = system_catalog.Schema;
@@ -71,10 +73,12 @@ const bigint: Target = .{ .column_type = .integer };
 const boolean: Target = .{ .column_type = .boolean };
 const text_list: Target = .{ .column_type = .array, .modifier = .{ .element = .text } };
 const double: Target = .{ .column_type = .real };
+const decimal: Target = .{ .column_type = .numeric };
 const interval: Target = .{ .column_type = .interval };
 const blob: Target = .{ .column_type = .blob };
 const moment: Target = .{ .column_type = .timestamptz };
 const uuid: Target = .{ .column_type = .uuid };
+const log_place_type: Target = extended.Kind.pg_lsn.target(0);
 /// Whatever comes.
 const anything: Target = .{ .column_type = .untyped };
 
@@ -297,6 +301,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "inet_client_addr", call(.{ .client = .address }, &.{}, 0, .{ .column_type = .inet }) },
     .{ "inet_client_port", call(.{ .client = .port }, &.{}, 0, integer) },
     .{ "int2vectorout", call(.vector_text, &.{anything}, 1, plain_text) },
+    .{ "mxid_age", fixed(replication_rows.age, &.{anything}, integer) },
     .{ "obj_description", call(.description, &.{ number_oid, own_name }, 1, plain_text) },
     .{ "oidvectorout", call(.vector_text, &.{anything}, 1, plain_text) },
     .{ "pg_advisory_lock", advisory(.{ .take = .{ .exclusive, .session } }) },
@@ -319,6 +324,9 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     ) },
     .{ "pg_conf_load_time", stable(usage_rows.startTime, &.{}, 0, moment) },
     .{ "pg_conversion_is_visible", visible() },
+    .{ "pg_current_wal_flush_lsn", changing(replication_rows.current, &.{}, 0, log_place_type) },
+    .{ "pg_current_wal_insert_lsn", changing(replication_rows.current, &.{}, 0, log_place_type) },
+    .{ "pg_current_wal_lsn", changing(replication_rows.current, &.{}, 0, log_place_type) },
     .{ "pg_encoding_to_char", call(.encoding_name, &.{integer}, 1, own_name) },
     .{ "pg_function_is_visible", visible() },
     .{ "pg_get_constraintdef", definition(.constraint) },
@@ -377,6 +385,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         1,
         objectTarget(.regclass),
     ) },
+    .{ "pg_is_wal_replay_paused", stable(replication_rows.isPaused, &.{}, 0, boolean) },
+    .{ "pg_last_wal_receive_lsn", changing(replication_rows.received, &.{}, 0, log_place_type) },
+    .{ "pg_last_wal_replay_lsn", changing(replication_rows.replayed, &.{}, 0, log_place_type) },
+    .{ "pg_last_xact_replay_timestamp", changing(replication_rows.replayedAt, &.{}, 0, moment) },
     .{ "pg_postmaster_start_time", stable(usage_rows.startTime, &.{}, 0, moment) },
     .{ "pg_relation_is_publishable", call(.is_table, &.{relation}, 1, boolean) },
     .{ "pg_relation_is_updatable", call(.updatable, &.{ relation, boolean }, 2, integer) },
@@ -400,6 +412,10 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_ts_dict_is_visible", visible() },
     .{ "pg_ts_parser_is_visible", visible() },
     .{ "pg_ts_template_is_visible", visible() },
+    .{
+        "pg_stat_get_db_numbackends",
+        stable(usage_rows.sessionCount, &.{number_oid}, 1, integer),
+    },
     .{ "pg_stat_reset", changing(usage_rows.reset, &.{}, 0, plain_text) },
     .{ "pg_table_size", sizeOf(.{ .size = .table }) },
     .{ "pg_tablespace_location", absent },
@@ -407,6 +423,11 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_total_relation_size", sizeOf(.{ .size = .all }) },
     .{ "pg_trigger_depth", call(.trigger_depth, &.{}, 0, integer) },
     .{ "pg_type_is_visible", visible() },
+    .{
+        "pg_wal_lsn_diff",
+        fixed(log_place.difference, &.{ log_place_type, log_place_type }, decimal),
+    },
+    .{ "pg_walfile_name", stable(log_place.fileName, &.{log_place_type}, 1, plain_text) },
     // `Typing` puts the name of the type before the value.
     .{ "pg_typeof", Function{
         .kind = .{ .number_of = .{ .object = .regtype, .is_needed = true } },

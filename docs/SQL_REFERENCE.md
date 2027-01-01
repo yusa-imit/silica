@@ -4376,6 +4376,7 @@ sees its own changes there.
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_stats` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out |
 | `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_archiver`, `pg_stat_bgwriter` | What statements have read and changed, see the [Operations Guide](OPERATIONS_GUIDE.md#4-what-is-used) |
+| `pg_stat_replication`, `pg_stat_wal_receiver` | The servers of a group, see [Three Servers](THREE_SERVERS.md#watching-the-servers) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions |
 
 Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its
@@ -4436,6 +4437,28 @@ The texts of these functions, the `pg_get_...`, name what the search path of the
 schema: `users` is `public.users` after `SET search_path TO ''`, which is how `pg_dump` asks.
 
 The shell has `.tables`, `.schema` and `.indexes` too.
+
+### Places in the Log
+
+The type `pg_lsn` is a place in the log of the database. Programs that watch a server or wait for another one use it:
+
+```sql
+SELECT pg_current_wal_lsn();                       -- 0/1A
+SELECT pg_wal_lsn_diff('0/1A', '0/10');            -- 10, as '0/1A'::pg_lsn - '0/10'
+```
+
+**It counts commits**, or the records in the log of [three servers](THREE_SERVERS.md). PostgreSQL counts bytes, so what a
+program shows as bytes is a number of commits here. A place can be compared, sorted and kept in a column, and a
+number added to it.
+
+| Function | What it gives |
+|---|---|
+| `pg_current_wal_lsn()`, `pg_current_wal_insert_lsn()`, `pg_current_wal_flush_lsn()` | The last commit. All three are the same. An error on a server that another one leads |
+| `pg_last_wal_receive_lsn()`, `pg_last_wal_replay_lsn()` | What a server that another one leads has on its disk, and what its queries see. NULL elsewhere |
+| `pg_last_xact_replay_timestamp()` | When that server has got the last commit, by its own clock |
+| `pg_wal_lsn_diff(a, b)` | `a - b` as a NUMERIC |
+| `pg_ls_waldir()`, in FROM | The `name`, `size` and `modification` of each file of the log |
+| `pg_walfile_name(place)`, `pg_is_wal_replay_paused()`, `age(datfrozenxid)`, `mxid_age(datminmxid)` | Something for programs that ask. Files of the log have other names here, and no numbers run out |
 
 ### Settings
 

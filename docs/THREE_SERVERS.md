@@ -109,6 +109,36 @@ go on.
 - The log of the group is in `app.db-raft`, or where `--raft-dir` says. It belongs to the database: a server
   does not start with only one of them.
 
+## Watching the Servers
+
+Programs that watch PostgreSQL find the group in the same views. On the server that leads, `pg_stat_replication` has a
+row for each of the others that it hears from:
+
+```sql
+SELECT application_name, client_addr, state, sync_state,
+       pg_wal_lsn_diff(pg_current_wal_lsn(), flush_lsn) AS behind
+FROM pg_stat_replication;
+```
+
+```text
+ application_name | client_addr |   state   | sync_state | behind
+------------------+-------------+-----------+------------+--------
+ server 2         | 10.0.0.2    | streaming | quorum     |      0
+ server 3         | 10.0.0.3    | streaming | quorum     |      4
+```
+
+- **Fewer rows than two: a server is gone**, and the group stops when the next one goes. This is the alarm to have.
+- `behind` counts records of the log, and not bytes. A number that grows for minutes says that a server or its
+  network is too slow.
+- `state` is `catchup` for a server that is `joining`.
+
+On each of the others, this is how old its rows can be. It grows too while nobody changes anything:
+
+```sql
+SELECT CASE WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN INTERVAL '0'
+            ELSE now() - pg_last_xact_replay_timestamp() END AS age;
+```
+
 ## Stopping a Server
 
 A server that ends with `systemctl stop`, Ctrl+C or a `SIGTERM` lets another one lead first, if it leads itself. Its

@@ -12,6 +12,7 @@ const Database = engine.Database;
 const Io = std.Io;
 const Quorum = quorum_mod.Quorum;
 const Storage = storage_mod.Storage;
+const Allocator = std.mem.Allocator;
 const Transaction = strata.store.Transaction;
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -52,6 +53,7 @@ const Pair = struct {
                 .awaitNewest = awaitNewest,
                 .begin = begin,
                 .commit = commit,
+                .look = look,
             } };
             member.session = try member.first.openSession(gpa, .{});
         }
@@ -82,6 +84,15 @@ const Pair = struct {
         var row = (try result.rows.?.next()).?;
         defer row.deinit();
         return row.values[0].integer;
+    }
+
+    /// The only value, or "" without a row. The caller owns it.
+    fn text(self: *Pair, allocator: Allocator, index: usize, sql: []const u8) ![]u8 {
+        var result = try self.members[index].session.execSQL(sql);
+        defer result.close(gpa);
+        var row = try result.rows.?.next() orelse return allocator.dupe(u8, "");
+        defer row.deinit();
+        return allocator.dupe(u8, row.values[0].text);
     }
 
     /// The leader loses the lead at every moment of `sql` at which it looks, and then not at all.
@@ -116,6 +127,23 @@ const Pair = struct {
             var row = next;
             row.deinit();
         }
+    }
+
+    fn look(context: *anyopaque, arena: Allocator) Allocator.Error!quorum_mod.State {
+        const member: *Member = @ptrCast(@alignCast(context));
+        const servers = try arena.alloc(quorum_mod.Server, 2);
+        const does_lead = member.pair.leader == member.index;
+        for (servers, 0..) |*server, index| server.* = .{
+            .id = @intCast(index + 1),
+            .host = if (index == 0) "10.0.0.1" else "two.example",
+            .port = 5433,
+            .is_this = index == member.index,
+            .is_leader = index == member.pair.leader,
+            .membership = .voter,
+            .is_there = if (does_lead or index == member.index) true else null,
+            .log_index = if (does_lead or index == member.index) 26 else null,
+        };
+        return .{ .servers = servers, .log_index = 26, .applied_index = 25, .applied_at = 1_000 };
     }
 
     fn leads(context: *anyopaque) bool {
@@ -243,6 +271,49 @@ test "only the server that leads takes changes" {
         }
         pair.turn();
     }
+}
+
+test "what the servers know of each other" {
+    var pair: Pair = undefined;
+    try pair.open();
+    defer pair.close();
+    const arena = std.testing.allocator;
+    const followers = "SELECT application_name || ' ' || concat_ws(',', client_addr, " ++
+        "client_hostname, client_port, state, sync_state, replay_lsn) FROM pg_stat_replication";
+    const leader = "SELECT concat_ws(',', status, flushed_lsn, sender_host, sender_port) " ++
+        "FROM pg_stat_wal_receiver";
+    const places = "SELECT concat_ws(',', pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn(), " ++
+        "pg_last_xact_replay_timestamp() = 'epoch'::timestamptz + INTERVAL '1 ms')";
+    for ([_]struct { usize, []const u8, []const u8 }{
+        .{ 0, followers, "server 2 two.example,5433,streaming,quorum,0/1A" },
+        .{ 1, followers, "" },
+        .{ 0, leader, "" },
+        .{ 1, leader, "streaming,0/1A,10.0.0.1,5433" },
+        .{ 0, "SELECT pg_current_wal_lsn()::text", "0/1A" },
+        .{ 0, places, "" },
+        .{ 1, places, "0/1A,0/19,t" },
+        .{ 1, "SELECT pg_is_wal_replay_paused()::text", "false" },
+    }) |case| {
+        const index, const sql, const wanted = case;
+        const found = try pair.text(arena, index, sql);
+        defer arena.free(found);
+        try std.testing.expectEqualStrings(wanted, found);
+    }
+    for ([_]struct { usize, []const u8 }{
+        .{ 1, "SELECT pg_current_wal_lsn()" },
+        .{ 0, "SELECT pg_is_wal_replay_paused()" },
+    }) |case| {
+        const index, const sql = case;
+        const answer = pair.text(arena, index, sql);
+        try std.testing.expectError(error.InvalidArgument, answer);
+        const failure = pair.members[index].session.failure(error.InvalidArgument);
+        try std.testing.expectEqualStrings("55000", failure.sqlstate);
+    }
+    pair.turn();
+    const other = try pair.text(arena, 1, followers);
+    defer arena.free(other);
+    const wanted = "server 1 10.0.0.1,5433,streaming,quorum,0/1A";
+    try std.testing.expectEqualStrings(wanted, other);
 }
 
 test "old rows do not claim to be the newest ones" {

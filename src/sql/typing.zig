@@ -35,6 +35,7 @@ const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
 const mac_address = @import("mac_address.zig");
+const log_place = @import("log_place.zig");
 const money = @import("money.zig");
 const network_function = @import("network_function.zig");
 const range_function = @import("range_function.zig");
@@ -3980,7 +3981,7 @@ const Typing = struct {
                 const is_there = range_function.canCast(own, target) and
                     bits_function.canCast(own, target) and
                     mac_address.canCast(own, target) and money.canCast(own, target) and
-                    point.canCast(own, target);
+                    point.canCast(own, target) and log_place.canCast(own, target);
                 if (own.isOtherOwn(target) or own.isNoEnumOf(target) or !is_there) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
@@ -4453,13 +4454,14 @@ const Typing = struct {
         return operator.result;
     }
 
-    /// The type of an operator with bits, the address of a card or MONEY at one side. Null if there
-    /// is no such operator.
+    /// The type of an operator with bits, the address of a card, MONEY or a place in the log at one
+    /// side. Null if there is no such operator.
     fn bitsType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
         const target = bits_function.resultOf(op, sides.a, sides.b) orelse
             mac_address.resultOf(op, sides.a, sides.b) orelse
             money.resultOf(op, sides.a, sides.b) orelse
-            point.resultOf(op, sides.a, sides.b) orelse return null;
+            point.resultOf(op, sides.a, sides.b) orelse
+            log_place.resultOf(op, sides.a, sides.b) orelse return null;
         const is_shift = op == .left_shift or op == .right_shift;
         if (is_shift and !point.areOwn(sides.a, sides.b)) {
             try self.give(sides.right, integer);
@@ -5265,10 +5267,18 @@ const Typing = struct {
     ) Error!Target {
         const has_order = std.mem.eql(u8, lower, "min") or std.mem.eql(u8, lower, "max");
         const has_money = types.len == 1 and money.isOwn(types[0]);
-        const lacks_order = types.len == 1 and !has_money and
+        const has_place = types.len == 1 and log_place.isOwn(types[0]);
+        const lacks_order = types.len == 1 and !has_money and !has_place and
             (types[0].column_type == .extended or range_function.isRange(types[0]));
         if ((has_order and lacks_order) or (has_money and std.mem.eql(u8, lower, "avg"))) {
             return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
+        }
+        if (types.len == 1 and std.mem.eql(u8, lower, "age")) {
+            const own = types[0];
+            if (own.objectType() == .xid) return integer;
+            if (own.column_type == .integer) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
+            }
         }
         if (range_function.resultOf(lower, types)) |target| {
             try self.giveRanges(lower, args, types);

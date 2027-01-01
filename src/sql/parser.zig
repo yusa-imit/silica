@@ -3443,7 +3443,7 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz xml xid pg_lsn regoperator " ++
+        const names = "timetz xml xid regoperator " ++
             "line lseg box path polygon circle void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};

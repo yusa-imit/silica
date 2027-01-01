@@ -73,14 +73,13 @@ pub fn run(arena: Allocator, group: *Group, statement: *const Statement) ![]cons
 }
 
 fn status(arena: Allocator, group: *Group) ![]const []const Value {
-    var views: Group.ServersBuffer = undefined;
-    const servers = try group.viewServers(arena, &views);
+    const servers = try group.viewServers(arena);
     const rows = try arena.alloc([]const Value, servers.len);
     for (rows, servers) |*row, *server| {
         row.* = try arena.dupe(Value, &.{
             .{ .integer = server.id },
-            .{ .text = server.address },
-            .{ .text = @tagName(server.role) },
+            .{ .text = try std.fmt.allocPrint(arena, "{s}:{d}", .{ server.host, server.port }) },
+            .{ .text = if (server.is_leader) "leader" else "follower" },
             .{ .text = @tagName(server.membership) },
             .{ .boolean = server.is_this },
             if (server.is_there) |is_there| .{ .boolean = is_there } else .null_value,

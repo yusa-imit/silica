@@ -428,6 +428,7 @@ There is no exporter of its own for Prometheus. A program that asks for these ev
 | The oldest open transaction | `SELECT max(now() - xact_start) FROM pg_stat_activity` | While it has changed something, nobody else can |
 | Space on the disk | `df`, `SELECT pg_database_size(current_database())` | A commit without space fails, and changes nothing |
 | The archive | `SELECT now() - last_archived_time, failed_count FROM pg_stat_archiver` | The time is how much would be lost with the disk. It is about a second as long as [the archive](#an-archive-back-to-any-moment) can be written |
+| The other servers of [a group](THREE_SERVERS.md#watching-the-servers) | `SELECT count(*) FROM pg_stat_replication` on the one that leads | Fewer than two: the group has nobody to spare |
 | The last good backup | The age of its file | |
 
 Nothing writes slow statements into a log. `pg_stat_activity` has those that run, and the extension

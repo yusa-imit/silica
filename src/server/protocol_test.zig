@@ -2256,6 +2256,22 @@ test "addresses of network cards and amounts of money in the binary format" {
     );
 }
 
+test "places in the log in the binary format" {
+    try expectTranscript(
+        \\P s~SELECT $1::pg_lsn AS a~
+        \\B ~s~1~#000000160000000a~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T a:3220:b ; D x000000160000000a ; C SELECT 1 ; Z I
+        \\B ~s~1~#00000016~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+        \\Q SELECT '16/A'::pg_lsn AS a, '16/A'::pg_lsn - '16/0' AS b
+        \\=> T a:3220 b:1700 ; D 16/A|10 ; C SELECT 1 ; Z I
+    );
+}
+
 test "points in the binary format" {
     try expectTranscript(
         \\Q CREATE TABLE t (p POINT)
