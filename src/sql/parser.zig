@@ -8329,6 +8329,7 @@ pub const Parser = struct {
             .left = left,
             .right = truth,
             .negated = !negated,
+            .is_truth = true,
         } }) catch return error.OutOfMemory;
     }
 

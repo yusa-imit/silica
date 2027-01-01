@@ -170,7 +170,7 @@ test "rows of different lengths are no rows to compare" {
         .{ "(NULL, 1) <> (2, 3)", "t" },
         .{ "(1, NULL) <> (1, 3)", "NULL" },
         .{ "(NULL, 1) < (2, 3)", "NULL" },
-        .{ "(1, 1) = (1, CAST('a' AS TEXT))", error.TypeError },
+        .{ "(1, 1) = (1, CAST('a' AS TEXT))", error.AnalysisError },
     });
 }
 
@@ -191,8 +191,8 @@ test "|| takes a NULL for an element or for an array, by its type" {
         .{ "CAST(NULL AS TEXT[]) || CAST('x' AS TEXT)", "{x}" },
         .{ "ARRAY[1,2] || 2.5", "{1,2,2.5}" },
         .{ "ARRAY[1,2] || '{3,4}'", "{1,2,3,4}" },
-        .{ "ARRAY[1,2] || CAST('a' AS TEXT)", error.TypeMismatch },
-        .{ "ARRAY[1,2] || CAST(NULL AS TEXT)", error.TypeMismatch },
+        .{ "ARRAY[1,2] || CAST('a' AS TEXT)", error.AnalysisError },
+        .{ "ARRAY[1,2] || CAST(NULL AS TEXT)", error.AnalysisError },
         .{ "ARRAY[1] || CAST(NULL AS INTEGER) || 2", "{1,NULL,2}" },
     });
 

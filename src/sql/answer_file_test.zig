@@ -672,6 +672,10 @@ test "privileges for the tables of a policy, of subqueries and of other statemen
     try expectAnswers("access_query");
 }
 
+test "what a function gives has the type that a condition or an operator needs" {
+    try expectAnswers("needed_types");
+}
+
 test "policies for some roles, ALTER POLICY and row_security" {
     try expectAnswers("policy_role");
 }

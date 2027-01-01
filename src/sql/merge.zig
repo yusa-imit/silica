@@ -369,13 +369,13 @@ pub const Merge = struct {
             .nothing => {},
             .delete => {
                 const policies = self.delete_policies;
-                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                try self.db.checkPolicies(scratch, target, .changed, policies, stored.values);
                 const values = try writer.delete(stored.*) orelse return;
                 try self.giveBack("DELETE", target, values, &stored.origin(), joined);
             },
             .update => |update| {
                 const policies = target.conditions;
-                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                try self.db.checkPolicies(scratch, target, .changed, policies, stored.values);
                 if (self.writer.leaves) |leaves| leaves.moved_to = null;
                 const found = try writer.update(
                     stored.*,
@@ -385,7 +385,7 @@ pub const Merge = struct {
                 );
                 const values = found orelse return;
                 if (self.readable) |condition| {
-                    try self.db.checkPolicies(scratch, target, &.{condition}, values);
+                    try self.db.checkPolicies(scratch, target, .new, &.{condition}, values);
                 }
                 if (self.shown == null) return;
                 const header = try self.db.newRowHeader();

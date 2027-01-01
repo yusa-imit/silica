@@ -215,6 +215,14 @@ pub const ColumnType = enum(u8) {
         return left.comparisonClass() == right.comparisonClass();
     }
 
+    /// Whether + - * / and % have no result for the type, whatever is on the other side.
+    pub fn isNeverComputed(column_type: ColumnType) bool {
+        return switch (column_type) {
+            .text, .citext, .boolean, .blob, .uuid => true,
+            else => false,
+        };
+    }
+
     fn comparisonClass(column_type: ColumnType) ColumnType {
         return switch (column_type) {
             .integer, .real, .numeric => .numeric,

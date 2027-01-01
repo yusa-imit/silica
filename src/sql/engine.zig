@@ -6923,7 +6923,7 @@ pub const Database = struct {
         for (table.columns, values) |column, value| {
             if (column.modifier.domain) |domain| try domain_type.check(self, gpa, domain, value);
         }
-        try self.checkPolicies(gpa, target, target.row_policies, values);
+        try self.checkPolicies(gpa, target, .new, target.row_policies, values);
         for (table.columns, values) |column, value| {
             if (column.flags.not_null and value == .null_value) {
                 const err = self.isNull(table.name, column.name);
@@ -7012,21 +7012,29 @@ pub const Database = struct {
         return err;
     }
 
+    /// The row that has to fit the policies. PostgreSQL speaks of a new row too for the one that an
+    /// INSERT has found in its place.
+    pub const PolicyRow = enum { new, conflict, changed };
+
     pub fn checkPolicies(
         self: *Database,
         gpa: Allocator,
         target: *const WriteTarget,
+        checked: PolicyRow,
         policies: []const *const ast_mod.Expr,
         values: []const Value,
     ) EngineError!void {
         const row = borrowedRow(gpa, target.names, values);
         for (policies) |condition| {
             if (!try self.isTrue(gpa, condition, &row)) {
-                const text = "new row violates row-level security policy for table \"{s}\"";
+                const text = "{s} row violates row-level security policy {s}for table \"{s}\"";
+                const subject = if (checked == .changed) "target" else "new";
+                const rule = if (checked == .new) "" else "(USING expression) ";
                 // For a partition, the policies are those of the table that the statement names.
                 const whole = if (target.leaf) |leaf| leaf.leaves.root else target;
                 const table = schema_mod.ownName(whole.table.name);
-                return self.fail(EngineError.RlsPolicyViolation, "", text, .{table});
+                const args = .{ subject, rule, table };
+                return self.fail(EngineError.RlsPolicyViolation, "", text, args);
             }
         }
     }
@@ -7746,7 +7754,7 @@ pub const Database = struct {
             .kind = .update,
             .reads_rows = true,
         });
-        try self.checkPolicies(gpa, target, policies.existing, old_row.values);
+        try self.checkPolicies(gpa, target, .conflict, policies.existing, old_row.values);
 
         const assignments = on_conflict.assignments;
         const given = try self.assignOnConflict(gpa, target, assignments, old_row.values, &both);
@@ -7760,7 +7768,7 @@ pub const Database = struct {
             return err;
         };
         try self.completeRow(gpa, target, new_values);
-        try self.checkPolicies(gpa, target, policies.new, new_values);
+        try self.checkPolicies(gpa, target, .new, policies.new, new_values);
         const header = try self.newRowHeader();
         try self.checkViews(gpa, target, new_values, &.{ .key = own_key, .header = header });
         self.pages.source = now;

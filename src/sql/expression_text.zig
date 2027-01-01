@@ -125,6 +125,11 @@ pub const Printer = struct {
                 try out.writeAll(if (is.negated) " IS NOT NULL)" else " IS NULL)");
             },
             .is_distinct_from => |is| {
+                if (is.is_truth) {
+                    try out.writeAll("(");
+                    try self.write(is.left);
+                    return out.print(" {s})", .{is.truth()});
+                }
                 if (is.negated) try out.writeAll("(NOT ");
                 try self.operator(is.left, "IS DISTINCT FROM", is.right);
                 if (is.negated) try out.writeAll(")");

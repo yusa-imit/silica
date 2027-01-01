@@ -1430,9 +1430,27 @@ pub const Analyzer = struct {
         sign: []const u8,
         right: *const ast.Expr,
     ) void {
-        if (self.typeOf(left).isComparableWith(self.typeOf(right))) return;
+        const a = self.typeOf(left);
+        const b = self.typeOf(right);
+        if (a.isComparableWith(b)) {
+            _ = self.leavesUnknown(left, a);
+            _ = self.leavesUnknown(right, b);
+            return;
+        }
         const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
         self.noteMissingOperator(part, sign, self.shownTarget(left), self.shownTarget(right));
+    }
+
+    /// What has a type that is not known here, as most functions have, is for `typing.zig`.
+    /// Returns whether it is such an expression.
+    fn leavesUnknown(self: *Analyzer, expr: *const ast.Expr, column_type: ColumnType) bool {
+        if (column_type != .untyped) return false;
+        switch (rewrite.bare(expr).*) {
+            // They take the type that the place needs.
+            .string_literal, .null_literal, .bind_parameter => return false,
+            else => self.needs_types = true,
+        }
+        return true;
     }
 
     fn checkComparableTypes(
@@ -1474,6 +1492,7 @@ pub const Analyzer = struct {
     /// `WHERE id = 1 OR 2` is an error, as in PostgreSQL. A text of the statement can be a BOOLEAN.
     fn checkCondition(self: *Analyzer, condition: *const ast.Expr, place: []const u8) void {
         const column_type = self.typeOf(condition);
+        _ = self.leavesUnknown(condition, column_type);
         if (column_type == .boolean or column_type == .untyped) return;
         const name: TypeName = .{ .target = self.shownTarget(condition) };
         const text = "argument of {s} must be type boolean, not type {f}";
@@ -2281,6 +2300,7 @@ pub const Analyzer = struct {
             .is_distinct_from => |idf| {
                 self.analyzeExpr(idf.left);
                 self.analyzeExpr(idf.right);
+                if (idf.is_truth) return self.checkCondition(idf.left, idf.truth());
                 self.checkComparable(idf.left, "=", idf.right);
             },
             .is_json => |ij| {
@@ -2289,15 +2309,15 @@ pub const Analyzer = struct {
             .like => |l| {
                 self.analyzeExpr(l.expr);
                 self.analyzeExpr(l.pattern);
-                const is_fit = isText(self.typeOf(l.expr)) and isText(self.typeOf(l.pattern));
-                const both_blob = self.typeOf(l.expr) == .blob and self.typeOf(l.pattern) != .text;
-                if (is_fit or both_blob or l.similar) return;
-                const sign: []const u8 = if (l.ilike)
-                    if (l.negated) "!~~*" else "~~*"
-                else if (l.negated) "!~~" else "~~";
+                const own = self.typeOf(l.expr);
+                const pattern = self.typeOf(l.pattern);
+                const is_left = self.leavesUnknown(l.expr, own) or
+                    self.leavesUnknown(l.pattern, pattern);
+                const is_fit = isText(own) and isText(pattern);
+                if (is_left or is_fit or l.similar or own == .blob and pattern != .text) return;
                 const part = rewrite.nameIn(l.expr) orelse "";
                 const left = self.shownTarget(l.expr);
-                self.noteMissingOperator(part, sign, left, self.shownTarget(l.pattern));
+                self.noteMissingOperator(part, l.sign(), left, self.shownTarget(l.pattern));
             },
             .case_expr => |c| {
                 const place = self.set_place;
@@ -2586,7 +2606,8 @@ pub const Analyzer = struct {
         if (a == .json or a == .jsonb or a == .array or a == .extended) return;
         // `typing.zig` knows whether the texts can be compared.
         if (op == .modulo and isText(a) and isText(b)) return;
-        if (!isNeverComputed(a) and !isNeverComputed(b)) return;
+        const is_left = self.leavesUnknown(left, a) or self.leavesUnknown(right, b);
+        if (is_left or (!a.isNeverComputed() and !b.isNeverComputed())) return;
         const part = rewrite.nameIn(left) orelse rewrite.nameIn(right) orelse "";
         self.noteMissingOperator(part, op.sign(), self.shownTarget(left), self.shownTarget(right));
     }
@@ -2594,14 +2615,6 @@ pub const Analyzer = struct {
     fn isText(column_type: ColumnType) bool {
         return switch (column_type) {
             .text, .citext, .untyped => true,
-            else => false,
-        };
-    }
-
-    /// Whether + - * / and % have no result for the type, whatever is on the other side.
-    fn isNeverComputed(column_type: ColumnType) bool {
-        return switch (column_type) {
-            .text, .citext, .boolean, .blob, .uuid => true,
             else => false,
         };
     }

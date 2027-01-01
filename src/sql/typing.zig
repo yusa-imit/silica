@@ -1819,14 +1819,14 @@ const Typing = struct {
                     .columns = try self.changedColumns(update.table, update.alias, update.from),
                 };
                 try self.assign(update.assignments, &scope);
-                if (update.where) |where| try self.want(where, &scope, plain(.boolean));
+                if (update.where) |where| try self.condition(where, &scope, "WHERE");
                 return self.returning(update.returning, &scope, shown);
             },
             .delete => |delete| {
                 const scope: Scope = .{
                     .columns = try self.changedColumns(delete.table, delete.alias, delete.using),
                 };
-                if (delete.where) |where| try self.want(where, &scope, plain(.boolean));
+                if (delete.where) |where| try self.condition(where, &scope, "WHERE");
                 return self.returning(delete.returning, &scope, shown);
             },
             .merge => |merge| {
@@ -1936,7 +1936,7 @@ const Typing = struct {
                 .columns = try std.mem.concat(arena, Column, &.{ columns, excluded }),
             };
             try self.assign(clause.assignments, &both);
-            if (clause.where) |where| try self.want(where, &both, plain(.boolean));
+            if (clause.where) |where| try self.condition(where, &both, "WHERE");
         }
         return self.returning(insert.returning, &scope, shown);
     }
@@ -2005,7 +2005,7 @@ const Typing = struct {
         const both: Scope = .{
             .columns = try std.mem.concat(self.arena.allocator(), Column, &.{ source, target }),
         };
-        try self.want(merge.on, &both, plain(.boolean));
+        try self.condition(merge.on, &both, "JOIN/ON");
         for (merge.when_clauses) |clause| {
             // A clause for rows without a partner sees one of the tables alone.
             const visible: Scope = switch (clause.condition) {
@@ -2013,9 +2013,7 @@ const Typing = struct {
                 .not_matched => .{ .columns = source },
                 .not_matched_source => .{ .columns = target },
             };
-            if (clause.extra_cond) |condition| {
-                try self.want(condition, &visible, plain(.boolean));
-            }
+            if (clause.extra_cond) |extra| try self.condition(extra, &visible, "WHEN");
             switch (clause.action) {
                 .delete, .nothing => {},
                 .update => |update| try self.assignIn(update.assignments, target, &visible),
@@ -2146,9 +2144,8 @@ const Typing = struct {
         defer self.windows = windows;
         self.windows = stmt.window_defs;
         const columns = try self.outputs(stmt.columns, &scope);
-        for ([_]?*const Expr{ stmt.where, stmt.having }) |condition| {
-            try self.want(condition orelse continue, &scope, plain(.boolean));
-        }
+        if (stmt.where) |where| try self.condition(where, &scope, "WHERE");
+        if (stmt.having) |having| try self.condition(having, &scope, "HAVING");
         for (stmt.distinct_on) |key| {
             if (!try self.noteOutput(key, stmt.columns)) _ = try self.typeOf(key, &scope);
         }
@@ -2479,7 +2476,7 @@ const Typing = struct {
                 const shared = scope.columns[0 .. scope.columns.len - both_count];
                 try uses.naturals.append(arena, .{ .table = join.table, .columns = shared });
             };
-            if (join.on_condition) |condition| try self.want(condition, &scope, plain(.boolean));
+            if (join.on_condition) |on| try self.condition(on, &scope, "JOIN/ON");
         }
         return scope.columns;
     }
@@ -3111,6 +3108,25 @@ const Typing = struct {
         self.giveParameter(expr, wanted);
     }
 
+    /// `place` is where the condition stands, for the message.
+    fn condition(
+        self: *Typing,
+        expr: *const Expr,
+        scope: *const Scope,
+        place: []const u8,
+    ) Error!void {
+        try self.needBoolean(expr, try self.typeOf(expr, scope), place);
+    }
+
+    /// As `condition`, for an expression that has the type `own`.
+    fn needBoolean(self: *Typing, expr: *const Expr, own: Target, place: []const u8) Error!void {
+        self.giveParameter(expr, plain(.boolean));
+        if (own.column_type == .boolean or !isTyped(own) or isBound(expr)) return;
+        const text = "argument of {s} must be type boolean, not type {f}";
+        const name: TypeName = .{ .target = own };
+        return reason.give(error.InvalidValue, "42804", text, .{ place, name });
+    }
+
     /// The numbers of a part of an array. Returns whether the part is a slice.
     fn typePlaces(self: *Typing, places: []const ast.ArrayPlace, scope: *const Scope) Error!bool {
         var has_slice = false;
@@ -3504,12 +3520,26 @@ const Typing = struct {
 
     /// The type that all of the values get. Parameters among them get it too.
     fn oneType(self: *Typing, exprs: []const *const Expr, scope: *const Scope) Error!Target {
-        if (exprs.len == 0 or try self.oneRowType(exprs, scope)) return untyped;
+        return self.oneTypeFor(exprs, &.{"="}, scope);
+    }
+
+    /// `signs` are how the first value is compared with the other ones, for the message. The last
+    /// is for the rest of them too.
+    fn oneTypeFor(
+        self: *Typing,
+        exprs: []const *const Expr,
+        signs: []const []const u8,
+        scope: *const Scope,
+    ) Error!Target {
+        if (exprs.len == 0 or try self.oneRowType(exprs, signs, scope)) return untyped;
         const own = try self.typesOf(exprs, scope);
         self.noteMix(own);
         var target = own[0];
-        for (own[1..]) |each| {
-            if (!areComparable(target, each)) return self.missingOperator(target, "=", each);
+        for (own[1..], 0..) |each, i| {
+            const sign = signs[@min(i, signs.len - 1)];
+            if (!canCompare(exprs[0], target, exprs[i + 1], each)) {
+                return self.missingOperator(target, sign, each);
+            }
             target = common(target, each);
         }
         for (exprs, own) |expr, each| {
@@ -3524,6 +3554,7 @@ const Typing = struct {
     fn oneRowType(
         self: *Typing,
         exprs: []const *const Expr,
+        signs: []const []const u8,
         scope: *const Scope,
     ) Error!bool {
         const first = rewrite.bare(exprs[0]);
@@ -3536,7 +3567,7 @@ const Typing = struct {
         const values = try self.arena.allocator().alloc(*const Expr, exprs.len);
         for (0..places.len) |i| {
             for (values, exprs) |*value, expr| value.* = rewrite.bare(expr).row_constructor[i];
-            _ = try self.oneType(values, scope);
+            _ = try self.oneTypeFor(values, signs, scope);
         }
         return true;
     }
@@ -3974,7 +4005,7 @@ const Typing = struct {
                     return typeOfNumber(-unary.operand.integer_literal);
                 },
                 .not => {
-                    try self.want(unary.operand, scope, plain(.boolean));
+                    try self.condition(unary.operand, scope, "NOT");
                     return plain(.boolean);
                 },
                 .bitwise_not => {
@@ -4050,7 +4081,7 @@ const Typing = struct {
             },
             .function_call => |call| {
                 if (call.is_operator) if (try self.signType(expr, scope)) |target| return target;
-                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
+                if (call.filter_clause) |filter| try self.condition(filter, scope, "FILTER");
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (enum_functions.has(call.name)) return self.rangeType(expr, scope);
                 if (json_fields.Function.find(call.name)) |function| {
@@ -4059,7 +4090,7 @@ const Typing = struct {
                 return self.callType(expr, call.name, call.args, scope);
             },
             .window_function => |call| {
-                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
+                if (call.filter_clause) |filter| try self.condition(filter, scope, "FILTER");
                 _ = try self.typesOf(call.partition_by, scope);
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 if (call.frame) |frame| {
@@ -4069,7 +4100,7 @@ const Typing = struct {
                 return self.callType(expr, call.name, call.args, scope);
             },
             .ordered_set_agg => |call| {
-                if (call.filter_clause) |filter| try self.want(filter, scope, plain(.boolean));
+                if (call.filter_clause) |filter| try self.condition(filter, scope, "FILTER");
                 for (call.order_by) |item| _ = try self.typeOf(item.expr, scope);
                 const types = try self.typesOf(call.args, scope);
                 if (planner.orderedSetFromName(call.name)) |function| {
@@ -4218,7 +4249,8 @@ const Typing = struct {
     fn conditionTypes(self: *Typing, expr: *const Expr, scope: *const Scope) Error!void {
         switch (expr.*) {
             .between => |between| {
-                _ = try self.oneType(&.{ between.expr, between.low, between.high }, scope);
+                const exprs: [3]*const Expr = .{ between.expr, between.low, between.high };
+                _ = try self.oneTypeFor(&exprs, &.{ ">=", "<=" }, scope);
             },
             .in_list => |in| {
                 if (in.list[0].* == .subquery) return self.inQuery(expr, scope);
@@ -4228,7 +4260,10 @@ const Typing = struct {
                 _ = try self.oneType(values, scope);
             },
             .is_null => |is_null| _ = try self.typeOf(is_null.expr, scope),
-            .is_distinct_from => |two| _ = try self.oneType(&.{ two.left, two.right }, scope),
+            .is_distinct_from => |two| {
+                if (two.is_truth) return self.condition(two.left, scope, two.truth());
+                _ = try self.oneType(&.{ two.left, two.right }, scope);
+            },
             .is_json => |is_json| {
                 const own = try self.typeOf(is_json.expr, scope);
                 self.giveParameter(is_json.expr, plain(.text));
@@ -4239,8 +4274,13 @@ const Typing = struct {
                 }
             },
             .like => |like| {
-                try self.want(like.expr, scope, plain(.text));
+                const own = try self.typeOf(like.expr, scope);
                 const pattern = try self.typeOf(like.pattern, scope);
+                const is_bound = isBound(like.expr) or isBound(like.pattern);
+                if (!like.similar and !is_bound and !canBeLike(own, pattern)) {
+                    return self.missingOperator(own, like.sign(), pattern);
+                }
+                self.giveParameter(like.expr, plain(.text));
                 self.giveParameter(like.pattern, plain(.text));
                 if (pattern.column_type != .citext) return;
                 // Beside one of these, a text of the statement is one too.
@@ -4277,7 +4317,7 @@ const Typing = struct {
         } else try self.typeOf(list, scope);
         try checkList(array);
         const is_known = isTyped(value) and !value.isOtherText(array);
-        if (is_known and !areComparable(arrayOf(value), array)) {
+        if (is_known and !canCompare(value_expr, arrayOf(value), list, array)) {
             return self.missingOperator(value, op.sign(), elementOf(array));
         }
         try self.give(list, arrayOf(value));
@@ -4297,7 +4337,8 @@ const Typing = struct {
         const are_texts = try self.arena.allocator().alloc(bool, columns.len);
         for (are_texts, fields, own, columns) |*is_text, field, each, *column| {
             self.noteMix(&.{ each, column.type });
-            if (wanted.* != .row_constructor and !areComparable(each, column.type)) {
+            const is_fit = is_row or isBound(field) or areComparable(each, column.type);
+            if (!is_fit) {
                 return self.missingOperator(each, "=", column.type);
             }
             try self.give(field, column.type);
@@ -4322,7 +4363,7 @@ const Typing = struct {
         for (case.when_clauses) |when| {
             try conditions.append(arena, when.condition);
             try results.append(arena, when.result);
-            if (case.operand == null) self.giveParameter(when.condition, plain(.boolean));
+            if (case.operand == null) try self.condition(when.condition, scope, "CASE/WHEN");
         }
         _ = try self.oneType(conditions.items, scope);
         const target = try self.sharedType("CASE", results.items, scope);
@@ -4337,7 +4378,7 @@ const Typing = struct {
         var a = try self.typeOf(left, scope);
         var b = try self.typeOf(right, scope);
         if (a.column_type == .array or b.column_type == .array) {
-            const are_alike = areComparable(a, b) and !a.isOtherOwn(b) and !a.isOtherText(b);
+            const are_alike = canBeJoined(a, b) and !a.isOtherOwn(b) and !a.isOtherText(b);
             if (!are_alike) return self.missingOperator(a, "||", b);
             // The operator does this for the other types, whose values know them.
             if (!isTyped(a) and hasOwnKind(b)) {
@@ -4701,7 +4742,8 @@ const Typing = struct {
         if (try self.rangeSignType(sign, &sides)) |target| return target;
         if (try self.networkType(sign, &sides)) |target| return target;
         if (try self.bitsType(shift.binary_op.op, &sides)) |target| return target;
-        if (sides.a.column_type == .extended or sides.b.column_type == .extended) {
+        for ([_]Target{ sides.a, sides.b }) |own| {
+            if (!isTyped(own) or own.column_type == .integer) continue;
             return self.missingOperator(sides.a, sign, sides.b);
         }
         self.giveParameter(sides.right, integer);
@@ -4725,6 +4767,7 @@ const Typing = struct {
         };
         const sides = try self.sidesOf(left, right, scope);
         const a, const b = .{ sides.a, sides.b };
+        const is_bound = isBound(left) or isBound(right);
         if (range_function.signOf(op)) |sign| {
             if (try self.rangeSignType(sign, &sides)) |target| return target;
         }
@@ -4739,6 +4782,9 @@ const Typing = struct {
         switch (op) {
             .add, .subtract, .multiply, .divide, .modulo => {
                 if (op == .subtract and a.column_type == .jsonb) return plain(.jsonb);
+                if (a.column_type.isNeverComputed() or b.column_type.isNeverComputed()) {
+                    if (!is_bound) return self.missingOperator(a, op.sign(), b);
+                }
                 if (besideParameter(op, b)) |target| self.giveParameter(left, target);
                 if (besideParameter(op, a)) |target| self.giveParameter(right, target);
                 self.noteMoved(op, a, b);
@@ -4751,9 +4797,13 @@ const Typing = struct {
             .less_than_or_equal,
             .greater_than_or_equal,
             => {
-                if (!areComparable(a, b)) return self.missingOperator(a, op.sign(), b);
+                if (!canCompare(left, a, right, b)) {
+                    return self.missingOperator(a, op.sign(), b);
+                }
                 self.noteMix(&.{ a, b });
-                if (try self.oneRowType(&.{ left, right }, scope)) return plain(.boolean);
+                if (try self.oneRowType(&.{ left, right }, &.{op.sign()}, scope)) {
+                    return plain(.boolean);
+                }
                 try self.give(left, b);
                 try self.give(right, a);
                 try self.readAsText(left, a, b);
@@ -4761,8 +4811,9 @@ const Typing = struct {
                 return plain(.boolean);
             },
             .@"and", .@"or" => {
-                self.giveParameter(left, plain(.boolean));
-                self.giveParameter(right, plain(.boolean));
+                const place = if (op == .@"and") "AND" else "OR";
+                try self.needBoolean(left, a, place);
+                try self.needBoolean(right, b, place);
                 return plain(.boolean);
             },
             .concat => unreachable, // `joinType` has it.
@@ -4773,12 +4824,16 @@ const Typing = struct {
             },
             .left_shift, .right_shift => unreachable, // `shiftType` has them.
             .json_extract, .json_path_extract => {
+                if (!isDocumentOrOpen(a)) return self.missingOperator(a, op.sign(), b);
                 return plain(if (a.column_type == .jsonb) .jsonb else .json);
             },
-            .json_extract_text, .json_path_extract_text => return plain(.text),
+            .json_extract_text, .json_path_extract_text => {
+                if (!isDocumentOrOpen(a)) return self.missingOperator(a, op.sign(), b);
+                return plain(.text);
+            },
             .json_delete_path => return plain(.jsonb),
             .json_contains, .json_contained_by => {
-                if (!areComparable(a, b)) return self.missingOperator(a, op.sign(), b);
+                if (!canCompare(left, a, right, b)) return self.missingOperator(a, op.sign(), b);
                 try self.give(left, b);
                 try self.give(right, a);
                 return plain(.boolean);
@@ -5038,7 +5093,9 @@ const Typing = struct {
         const has_numbers = isNumber(left.column_type) and isNumber(right.column_type) and
             left.column_type != right.column_type;
         const target = if (has_numbers or !isTyped(left)) common(left, right) else left;
-        if (!areComparable(left, right)) return self.missingOperator(left, "=", right);
+        if (!canCompare(args[0], left, args[1], right)) {
+            return self.missingOperator(left, "=", right);
+        }
         if (self.shared) |shared| try shared.add(args[0..1], own[0..1], target);
         for (args) |arg| try self.give(arg, target);
         return notVarchar(withoutLimits(target));
@@ -5286,6 +5343,15 @@ const Typing = struct {
         args: []const *const Expr,
         types: []const Target,
     ) Error!Target {
+        const is_computed = switch (result) {
+            .average, .rounded, .sum, .variance => true,
+            else => std.mem.eql(u8, lower, "abs"),
+        };
+        if (is_computed and types.len > 0 and types[0].column_type.isNeverComputed()) {
+            if (!isBound(args[0])) {
+                return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
+            }
+        }
         const has_order = std.mem.eql(u8, lower, "min") or std.mem.eql(u8, lower, "max");
         const has_money = types.len == 1 and money.isOwn(types[0]);
         const has_place = types.len == 1 and log_place.isOwn(types[0]);
@@ -5418,9 +5484,40 @@ fn hasOwnKind(target: Target) bool {
         target.rangeKind() != null or target.isCode();
 }
 
-/// The analyzer refuses to compare most types that have nothing in common. It does not know which
-/// enum is which, nor the elements of an array. `ARRAY['a']` has texts, as in PostgreSQL.
+/// The analyzer refuses to compare most columns that have nothing in common. It does not know the
+/// types of most functions, nor which enum is which, nor the elements of an array. `ARRAY['a']` has
+/// texts, as in PostgreSQL.
 fn areComparable(a: Target, b: Target) bool {
+    const have_elements = a.column_type == .array and b.column_type == .array;
+    const are_near = !have_elements or a.modifier.element.canShareWith(b.modifier.element);
+    return are_near and a.column_type.canShareWith(b.column_type) and haveOneKind(a, b);
+}
+
+/// Whether `||` can make an array of the two, of which one is an array.
+fn canBeJoined(a: Target, b: Target) bool {
+    const left, const right = .{ a.column_type, b.column_type };
+    const are_near = if (left == .array and right == .array)
+        a.modifier.element.canShareWith(b.modifier.element)
+    else if (left == .array)
+        a.modifier.element.canShareWith(right)
+    else
+        b.modifier.element.canShareWith(left);
+    return are_near and haveOneKind(a, b);
+}
+
+/// `areComparable` for two expressions.
+fn canCompare(left: *const Expr, a: Target, right: *const Expr, b: Target) bool {
+    if (isBound(left) or isBound(right)) return haveOneKind(a, b);
+    return areComparable(a, b);
+}
+
+/// The value that a program has bound becomes what stands beside it, if it can.
+fn isBound(expr: *const Expr) bool {
+    return rewrite.bare(expr).* == .bind_parameter;
+}
+
+/// Whether the two are not of two enums, two types of ranges or arrays of two types.
+fn haveOneKind(a: Target, b: Target) bool {
     if (a.isOtherEnum(b)) return false;
     if (a.rangeKind()) |kind| if (b.rangeKind()) |other| {
         if (kind != other) return false;
@@ -5430,6 +5527,12 @@ fn areComparable(a: Target, b: Target) bool {
     if (a.isOtherOwn(b) or a.isOtherText(b)) return false;
     const has_enum = a.modifier.enumeration != null or b.modifier.enumeration != null;
     return !has_enum or a.modifier.element == b.modifier.element;
+}
+
+/// Whether LIKE has an operator for the two. One for a BLOB takes a text of the statement too.
+pub fn canBeLike(a: Target, pattern: Target) bool {
+    if (isTextOrOpen(a) and isTextOrOpen(pattern)) return true;
+    return a.column_type == .blob and pattern.column_type != .text;
 }
 
 fn isNumber(column_type: ColumnType) bool {
@@ -5591,6 +5694,10 @@ fn arithmeticType(op: ast.BinaryOp, a: Target, b: Target) Target {
 fn trigramFunction(name: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, name, "tsquery_phrase")) return "similarity_dist";
     return if (trigram_function.signOf(name) != null) name else null;
+}
+
+fn isDocumentOrOpen(target: Target) bool {
+    return !isTyped(target) or target.column_type == .json or target.column_type == .jsonb;
 }
 
 fn isTextOrOpen(target: Target) bool {

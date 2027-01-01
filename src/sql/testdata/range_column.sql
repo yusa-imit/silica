@@ -73,8 +73,11 @@ ALTER TABLE r ALTER COLUMN a TYPE int8range;
 DROP VIEW v;
 ALTER TABLE r ALTER COLUMN a TYPE int8range;
 --> ERROR 42804: column "a" cannot be cast automatically to type int8range
-ALTER TABLE r ALTER COLUMN a TYPE text;
+CREATE TABLE one (a int4range CHECK (NOT isempty(a)));
+INSERT INTO one VALUES ('[1,3)');
+ALTER TABLE one ALTER COLUMN a TYPE text;
 --> ERROR 42883: function isempty(text) does not exist
+DROP TABLE one;
 SELECT a, pg_typeof(a) FROM r ORDER BY id;
 --> [1,3)|int4range
 --> [3,5)|int4range

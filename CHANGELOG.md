@@ -607,6 +607,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client had confirmed the first. That was so for each client that asks for TLS first, as psql and most drivers do.
 - A computed column of a view, read through another view, was a text for the statement around it: `WHERE total > 20` was
   the error `operator does not exist: text > integer`.
+- With row policies, `INSERT ... ON CONFLICT (id)` needs a new row that the role can read, as in PostgreSQL. The row was
+  written although the SELECT policies hide it.
 - `INSERT ... ON CONFLICT DO UPDATE` through a view is an error if the row that is there is none that the view shows, as
   in the newest releases of PostgreSQL.
 - An `INSERT ... ON CONFLICT` through a view with a check option looks at the row only if it writes it, and the error of
@@ -842,6 +844,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SQLSTATE: `invalid input syntax for type integer: "abc"`, `date/time field value out of range: "2024-13-01"`,
   `operator does not exist: text = integer`. It was "invalid text for the type" or "the value has the wrong type".
   psql shows the place in the statement, and an error in a parameter says which one it is.
+- **A comparison of two types that have no operator is an error for the results of functions, CASE and queries too**, as
+  in PostgreSQL: `WHERE id = lower(name)` says `operator does not exist: integer = text`. It found no rows, and nobody
+  was told. A condition that is no BOOLEAN is an error as well: `WHERE coalesce(a, 1)` says
+  `argument of WHERE must be type boolean, not type integer`. A view or a CHECK constraint that has such a mistake
+  becomes an error where something uses it.
 - **A call that no function takes says so with the types of its arguments**: `function lower(integer) does not exist`,
   as in PostgreSQL. It was "the value has the wrong type" or "function lower does not take 2 arguments". The errors
   about aggregates, window functions, sets of rows and subqueries in places where they cannot be, about GROUP BY,

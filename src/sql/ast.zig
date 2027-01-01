@@ -581,6 +581,16 @@ pub const Expr = union(enum) {
         right: *const Expr,
         /// true = IS NOT DISTINCT FROM, false = IS DISTINCT FROM
         negated: bool = false,
+        /// Whether it is written `expr IS [NOT] TRUE`, or FALSE. Then `right` is that value.
+        is_truth: bool = false,
+
+        /// As the statement has it, for a message.
+        pub fn truth(self: @This()) []const u8 {
+            if (self.right.boolean_literal) {
+                return if (self.negated) "IS TRUE" else "IS NOT TRUE";
+            }
+            return if (self.negated) "IS FALSE" else "IS NOT FALSE";
+        }
     },
     /// expr IS [NOT] JSON [VALUE|OBJECT|ARRAY|SCALAR]  (SQL:2016)
     is_json: struct {
@@ -596,6 +606,12 @@ pub const Expr = union(enum) {
         negated: bool = false,
         ilike: bool = false,
         similar: bool = false,
+
+        /// The name of its operator.
+        pub fn sign(self: @This()) []const u8 {
+            if (self.ilike) return if (self.negated) "!~~*" else "~~*";
+            return if (self.negated) "!~~" else "~~";
+        }
     },
     /// CASE [expr] WHEN ... THEN ... [ELSE ...] END
     case_expr: struct {

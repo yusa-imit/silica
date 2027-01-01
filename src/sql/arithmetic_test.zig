@@ -314,7 +314,7 @@ test "joining texts, bytes and arrays" {
         .{ "ARRAY[1,2] || ARRAY[CAST(0.5 AS REAL)]", "{1,2,0.5}" },
         .{ "ARRAY[1,2] || NULL", "{1,2}" },
         .{ "ARRAY[1,2] || 'a'", error.InvalidValue },
-        .{ "ARRAY[1,2] || CAST('3' AS TEXT)", error.TypeMismatch },
+        .{ "ARRAY[1,2] || CAST('3' AS TEXT)", error.AnalysisError },
         .{ "ARRAY['a'] || CAST('b' AS TEXT)", "{a,b}" },
         .{ "CAST('{}' AS INTEGER[]) || 1", "{1}" },
     });
@@ -370,7 +370,7 @@ test "mathematical functions" {
         .{ "width_bucket(-1, 0, 10, 5)", "0" },
         .{ "width_bucket(11, 0, 10, 5)", "6" },
         .{ "width_bucket(5, 0, 10, 0)", error.InvalidArgument },
-        .{ "abs(true)", error.TypeError },
+        .{ "abs(true)", error.InvalidValue },
         .{ "round('2.5')", "2" },
         .{ "floor(NULL)", "NULL" },
     });
