@@ -44,6 +44,7 @@ const hstore = @import("hstore.zig");
 const hstore_function = @import("hstore_function.zig");
 const infinity = @import("infinity.zig");
 const interrupt = @import("interrupt.zig");
+const push_down = @import("push_down.zig");
 const joining = @import("joining.zig");
 const query_once = @import("query_once.zig");
 const quick_condition = @import("quick_condition.zig");
@@ -3560,6 +3561,7 @@ pub const RowIterator = struct {
     pub const VTable = struct {
         next: *const fn (ptr: *anyopaque) ExecError!?Row,
         lend: ?*const fn (ptr: *anyopaque) ExecError!?Row = null,
+        skip: ?*const fn (ptr: *anyopaque, count_max: u64) ExecError!u64 = null,
         close: *const fn (ptr: *anyopaque) void,
         columns: *const fn (ptr: *anyopaque, gpa: Allocator) Allocator.Error![]const []const u8,
     };
@@ -3576,6 +3578,14 @@ pub const RowIterator = struct {
         try interrupt.goOn();
         const lend_or_next = self.vtable.lend orelse self.vtable.next;
         return lend_or_next(self.ptr);
+    }
+
+    /// Passes over the next rows without making them, `count_max` at most, and returns how many
+    /// they were. An operator that cannot do this passes over none, so only `next` and `lend` tell
+    /// whether there are more.
+    pub fn skip(self: RowIterator, count_max: u64) ExecError!u64 {
+        const skipOf = self.vtable.skip orelse return 0;
+        return skipOf(self.ptr, count_max);
     }
 
     pub fn close(self: RowIterator) void {
@@ -3596,6 +3606,7 @@ pub const RowIterator = struct {
             .vtable = &.{
                 .next = @ptrCast(&Op.next),
                 .lend = if (@hasDecl(Op, "lend")) @ptrCast(&Op.lend) else null,
+                .skip = if (@hasDecl(Op, "skip")) @ptrCast(&Op.skip) else null,
                 .close = @ptrCast(&Op.close),
                 .columns = @ptrCast(&Op.columns),
             },
@@ -3725,6 +3736,24 @@ pub const ScanOp = struct {
         return try self.lent.?.read(stored.values, names, defaults, hidden);
     }
 
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *ScanOp, count_max: u64) ExecError!u64 {
+        // Somebody has to look at each row.
+        const is_all = self.sample_pct >= 100 and self.skipped == null and self.reader.seesAll();
+        if (!is_all) return 0;
+        if (!self.opened) try self.open();
+        var count: u64 = 0;
+        while (count < count_max) {
+            try interrupt.goOn();
+            const passed = self.cursor.?.passForward(&.{ .count_max = count_max - count }) catch
+                return ExecError.StorageError;
+            if (passed == 0) break;
+            count += passed;
+        }
+        self.row_count += count;
+        return count;
+    }
+
     /// The next row that the statement sees. It is valid up to the next call.
     fn nextEntry(self: *ScanOp) ExecError!?Cursor.LentEntry {
         if (!self.opened) try self.open();
@@ -3797,6 +3826,9 @@ pub const IndexScanOp = struct {
     lent: ?LentRow = null,
     /// The stored row that `lent` needs.
     held: []const u8 = "",
+    /// Entries with longer keys may not be passed over: those of an index that gives its rows in an
+    /// order do not have the whole values, so that somebody has to sort them.
+    key_length_max: usize = std.math.maxInt(usize),
 
     pub fn init(
         allocator: Allocator,
@@ -3865,14 +3897,30 @@ pub const IndexScanOp = struct {
         return null;
     }
 
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *IndexScanOp, count_max: u64) ExecError!u64 {
+        if (!self.reader.seesAll()) return 0; // That is in the rows.
+        self.is_read = true;
+        const count = self.entries.pass(count_max, self.key_length_max) catch |err|
+            return entryError(err);
+        if (self.entry_count) |entry_count| entry_count.* += count;
+        self.found_count += count;
+        return count;
+    }
+
+    fn entryError(err: anyerror) ExecError {
+        return switch (err) {
+            error.OutOfMemory => ExecError.OutOfMemory,
+            error.Stopped => ExecError.Stopped,
+            else => ExecError.StorageError,
+        };
+    }
+
     fn nextEntry(self: *IndexScanOp) ExecError!?Cursor.LentEntry {
         try interrupt.goOn();
         if (self.entry_count) |count| count.* += 1;
         self.is_read = true;
-        const entry = self.entries.nextEntry() catch |err| return switch (err) {
-            error.OutOfMemory => ExecError.OutOfMemory,
-            else => ExecError.StorageError,
-        };
+        const entry = self.entries.nextEntry() catch |err| return entryError(err);
         if (entry != null) self.found_count += 1;
         return entry;
     }
@@ -4415,6 +4463,21 @@ pub const ProjectOp = struct {
         };
     }
 
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *ProjectOp, count_max: u64) ExecError!u64 {
+        if (!canSkip(self.columns)) return 0;
+        self.forgetInput();
+        return self.input.skip(count_max);
+    }
+
+    /// Whether nobody can tell that the values of a row were not computed.
+    pub fn canSkip(columns_list: []const PlanNode.ProjectColumn) bool {
+        for (columns_list) |column| {
+            if (!push_down.isSafe(column.value orelse column.expr)) return false;
+        }
+        return true;
+    }
+
     /// Nobody has the last row of `lend` any more.
     fn forgetInput(self: *ProjectOp) void {
         if (self.glance) |*glance| glance.forget(self.allocator);
@@ -4486,6 +4549,7 @@ pub const ProjectOp = struct {
             .vtable = &.{
                 .next = @ptrCast(&ProjectOp.next),
                 .lend = @ptrCast(&ProjectOp.lend),
+                .skip = @ptrCast(&ProjectOp.skip),
                 .close = @ptrCast(&ProjectOp.close),
                 .columns = @ptrCast(&ProjectOp.outputColumns),
             },
@@ -4562,6 +4626,11 @@ pub const SubqueryOp = struct {
         return row;
     }
 
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *SubqueryOp, count_max: u64) ExecError!u64 {
+        return self.input.skip(count_max);
+    }
+
     pub fn close(self: *SubqueryOp) void {
         self.shared_names.close();
         self.input.close();
@@ -4597,6 +4666,11 @@ pub const OuterRowOp = struct {
         var row = try self.input.lend() orelse return null;
         row.outer = self.outer;
         return row;
+    }
+
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *OuterRowOp, count_max: u64) ExecError!u64 {
+        return self.input.skip(count_max);
     }
 
     pub fn close(self: *OuterRowOp) void {
@@ -4660,9 +4734,13 @@ pub const LimitOp = struct {
         self: *LimitOp,
         comptime nextOf: fn (RowIterator) ExecError!?Row,
     ) ExecError!?Row {
-        while (self.skipped < self.offset_count) : (self.skipped += 1) {
+        while (self.skipped < self.offset_count) {
+            const passed = try self.input.skip(self.offset_count - self.skipped);
+            self.skipped += passed;
+            if (passed > 0) continue;
             var row = try self.input.lend() orelse return null;
             row.deinit();
+            self.skipped += 1;
         }
         const is_full = if (self.limit_count) |count| self.returned >= count else false;
         if (is_full and (!self.with_ties or self.tie_key == null)) return null;
@@ -4762,6 +4840,9 @@ pub const SortOp = struct {
     /// The place of the last row of the `row_goal` first ones, once there are so many. No row
     /// behind it is kept.
     bound: ?usize = null,
+    /// The first item of `sorted_by` whose value in the first row of the group is longer than what
+    /// the input has the order of.
+    long_item: ?usize = null,
     /// The first row of the next group.
     next_entry: ?Entry = null,
     is_input_read: bool = false,
@@ -4920,31 +5001,33 @@ pub const SortOp = struct {
     fn isOfGroup(self: *const SortOp, keys: []const Value) Allocator.Error!bool {
         const sorted_by = self.sorted_by orelse return true;
         if (self.entries.items.len == 0) return true;
-        const gpa = self.allocator;
         const first = self.entries.items[0].keys;
-        for (first[0..sorted_by.item_count], keys[0..sorted_by.item_count]) |x, y| {
-            if (x.compare(y) == .eq) continue;
-            const x_key = try value_key.ofRow(gpa, &.{x});
-            defer gpa.free(x_key);
-            const y_key = try value_key.ofRow(gpa, &.{y});
-            defer gpa.free(y_key);
-            const length = sorted_by.whole_max;
-            if (x_key.len <= length or y_key.len <= length) return false;
-            if (!std.mem.eql(u8, x_key[0..length], y_key[0..length])) return false;
+        for (0..self.long_item orelse sorted_by.item_count) |i| {
+            if (first[i].compare(keys[i]) != .eq) return false;
         }
-        return true;
+        const place = self.long_item orelse return true;
+        if (first[place].compare(keys[place]) == .eq) return true;
+        // An index has values that begin in the same way in the order of their hashes.
+        const gpa = self.allocator;
+        const key = try value_key.ofRow(gpa, keys[place..][0..1]);
+        defer gpa.free(key);
+        const first_key = try value_key.ofRow(gpa, first[place..][0..1]);
+        defer gpa.free(first_key);
+        const length = sorted_by.whole_max;
+        return key.len > length and std.mem.eql(u8, key[0..length], first_key[0..length]);
     }
 
-    /// Whether no row that comes behind the first one of the group can be before it.
-    fn isInPlace(self: *const SortOp) Allocator.Error!bool {
+    /// Looks at the first row of a group. Returns whether no row that comes behind it can be before
+    /// it.
+    fn isInPlace(self: *SortOp) Allocator.Error!bool {
         const sorted_by = self.sorted_by orelse return false;
-        if (sorted_by.item_count < self.order_by.len) return false;
-        for (self.entries.items[0].keys) |value| {
+        const first = self.entries.items[0].keys[0..sorted_by.item_count];
+        self.long_item = for (first, 0..) |value, i| {
             const key = try value_key.ofRow(self.allocator, &.{value});
             defer self.allocator.free(key);
-            if (key.len > sorted_by.whole_max) return false;
-        }
-        return true;
+            if (key.len > sorted_by.whole_max) break i;
+        } else null;
+        return self.long_item == null and sorted_by.item_count == self.order_by.len;
     }
 
     pub fn next(self: *SortOp) ExecError!?Row {
@@ -4969,6 +5052,15 @@ pub const SortOp = struct {
             count += 1;
         };
         return self.result;
+    }
+
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *SortOp, count_max: u64) ExecError!u64 {
+        // Only those that an index has put into their places.
+        const sorted_by = self.sorted_by orelse return 0;
+        if (sorted_by.item_count < self.order_by.len) return 0;
+        if (self.index < self.entries.items.len or self.next_entry != null) return 0;
+        return self.input.skip(count_max);
     }
 
     fn keptLen(self: *const SortOp) usize {

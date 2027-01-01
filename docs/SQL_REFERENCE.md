@@ -4604,7 +4604,9 @@ These work as they are: `==`, `typeof(x)`, `?` for a parameter, `BLOB`, `X'41'`,
 
 1. An index finds the rows of `=`, IN, `<`, `>`, BETWEEN, `LIKE 'abc%'` and IS NULL, and those that UNIQUE and foreign
    keys ask for. See [CREATE INDEX](#create-index-1). A GIN index does so for `@>`, `@@`, `@?`, `?`, `?&` and `?|`.
-   ORDER BY with a LIMIT, `min` and `max` read the first rows of an index.
+   ORDER BY with a LIMIT, `min` and `max` read the first rows of an index, also behind a GROUP BY or a DISTINCT of the
+   same columns. A large OFFSET still counts all that it leaves out, so `WHERE id > 1234 ORDER BY id LIMIT 10` with the
+   last `id` of the page before is the faster way through a long list.
 2. A join on equal values reads each table once, also with a comma: `FROM a, b WHERE a.id = b.a_id`. If one
    side has few rows, an index on the column of the other one finds their matches. The values can be computed,
    as in `lower(a.name) = lower(b.name)`, but not by a function that is VOLATILE, which is what `CREATE FUNCTION`

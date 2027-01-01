@@ -53,6 +53,7 @@ pub const Kind = enum {
     incremental_sort,
     aggregate,
     hash_aggregate,
+    group_aggregate,
     grouping_sets,
     unique,
     limit,
@@ -270,6 +271,15 @@ const Tracer = struct {
         const row = try self.inner.next();
         self.watch.end(row != null);
         return row;
+    }
+
+    /// See `RowIterator.skip`.
+    pub fn skip(self: *Tracer, count_max: u64) executor.ExecError!u64 {
+        self.watch.begin();
+        const count = try self.inner.skip(count_max);
+        self.watch.end(count > 0);
+        self.watch.counts.rows += count -| 1; // It has counted one.
+        return count;
     }
 
     pub fn close(self: *Tracer) void {

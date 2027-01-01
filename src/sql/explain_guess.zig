@@ -98,10 +98,20 @@ pub const Estimate = struct {
                 result.startup = first.total + first.rows * operator_cost;
                 result.total = result.startup + row_cost;
             },
-            .hash_aggregate, .grouping_sets, .unique => {
+            .unique => {
+                result.rows = @max(1, @min(first.rows, group_count_usual));
+                result.startup = first.startup;
+                result.total = first.total + first.rows * operator_cost;
+            },
+            .hash_aggregate, .grouping_sets => {
                 result.rows = @max(1, @min(first.rows, group_count_usual));
                 result.startup = first.total + first.rows * operator_cost;
                 result.total = result.startup + result.rows * row_cost;
+            },
+            .group_aggregate => {
+                result.rows = @max(1, @min(first.rows, group_count_usual));
+                result.startup = first.startup;
+                result.total = first.total + first.rows * operator_cost + result.rows * row_cost;
             },
             .modify_table => {
                 result.rows = 0;

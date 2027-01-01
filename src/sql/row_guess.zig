@@ -63,6 +63,14 @@ pub const Table = struct {
     row_count: f64,
 };
 
+/// About how many rows of the table of a condition have the same values for the items.
+pub fn rowsPerKey(condition: *const Condition, items: []const ast.OrderByItem) EngineError!f64 {
+    var guesser: Guesser = .init(condition.db);
+    defer guesser.deinit();
+    const table = try guesser.openTable(condition.table.name, condition.name) orelse return 1;
+    return guesser.rowsPerKeyOf(table, items);
+}
+
 pub const Guesser = struct {
     db: *Database,
     /// For what is only needed to guess.
@@ -184,7 +192,7 @@ pub const Guesser = struct {
         scan: PlanNode.Scan,
         parts: []const *const Expr,
     ) EngineError!?Rows {
-        const table = try self.openTable(scan) orelse return null;
+        const table = try self.openTable(scan.table, scan.name()) orelse return null;
         const row_count = table.row_count;
         if (parts.len == 0) {
             return .{ .count = row_count, .read_count = row_count, .table = table };
@@ -235,9 +243,10 @@ pub const Guesser = struct {
         return rest.items;
     }
 
-    fn openTable(self: *Guesser, scan: PlanNode.Scan) EngineError!?*Table {
+    /// `name` is what the statement calls it.
+    fn openTable(self: *Guesser, table_name: []const u8, name: []const u8) EngineError!?*Table {
         const gpa = self.arena.allocator();
-        const held = self.db.holdTable(scan.table) catch |err|
+        const held = self.db.holdTable(table_name) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else null;
         self.held.append(gpa, held) catch |err| {
             held.release();
@@ -248,7 +257,7 @@ pub const Guesser = struct {
         table.* = .{
             .held = held,
             .info = info,
-            .name = scan.name(),
+            .name = name,
             .row_count = @max(1, try self.sizeOf(info)),
         };
         return table;
@@ -332,6 +341,33 @@ pub const Guesser = struct {
             combinations *= try self.countDistinct(table, index.columnAt(i));
         }
         return @min(1, table.row_count / combinations);
+    }
+
+    /// About how many rows of a table have the same values for the items of an ORDER BY.
+    pub fn rowsPerKey(
+        self: *Guesser,
+        scan: PlanNode.Scan,
+        items: []const ast.OrderByItem,
+    ) EngineError!f64 {
+        const table = try self.openTable(scan.table, scan.name()) orelse return 1;
+        return self.rowsPerKeyOf(table, items);
+    }
+
+    fn rowsPerKeyOf(
+        self: *Guesser,
+        table: *Table,
+        items: []const ast.OrderByItem,
+    ) EngineError!f64 {
+        var combinations: f64 = 1;
+        for (items) |*item| {
+            var buffer: [4]u16 = @splat(0);
+            var places: std.ArrayList(u16) = .initBuffer(&buffer);
+            const reads: ReadsColumns = .{ .table = table.info, .places = &places };
+            _ = rewrite.any(reads, *const Expr, item.expr);
+            // Most values that are computed are different for different values of their columns.
+            for (places.items) |place| combinations *= try self.countDistinct(table, place);
+        }
+        return @max(1, table.row_count / combinations);
     }
 
     fn statsOf(self: *Guesser, table: *Table, place: u16) EngineError!?*const ColumnStats {
@@ -679,6 +715,22 @@ const ReadsTable = struct {
     pub fn holds(self: ReadsTable, expr: *const Expr) ?bool {
         if (expr.* != .column_ref) return null;
         return if (self.condition.placeOf(expr) != null) true else null;
+    }
+};
+
+/// Notes which columns of a table an expression reads, the first ones if there are many.
+const ReadsColumns = struct {
+    table: *const TableInfo,
+    places: *std.ArrayList(u16),
+
+    pub const enters_queries = false;
+
+    pub fn holds(self: ReadsColumns, expr: *const Expr) ?bool {
+        if (expr.* != .column_ref) return null;
+        const place = self.table.columnIndex(expr.column_ref.name) orelse return false;
+        if (std.mem.findScalar(u16, self.places.items, place) != null) return false;
+        self.places.appendBounded(place) catch return true;
+        return false;
     }
 };
 

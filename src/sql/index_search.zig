@@ -23,6 +23,7 @@ const partition = @import("partition.zig");
 const range_entries = @import("range_entries.zig");
 const range_search = @import("range_search.zig");
 const rewrite = @import("rewrite.zig");
+const row_guess = @import("row_guess.zig");
 const table_index = @import("table_index.zig");
 const RowKey = table_index.RowKey;
 const Bound = table_index.Bound;
@@ -354,13 +355,18 @@ pub fn findOrdered(
         var ordered = try orderedIn(condition, items, wanted, index) orelse continue;
         const pages = condition.db.pages;
         const spans = ordered.search.spans;
-        ordered.search.row_count = table_index.guessCount(pages, index.root_page_id, spans) catch
+        const count_in_index = table_index.guessCount(pages, index.root_page_id, spans) catch
             return EngineError.StorageError;
+        ordered.search.row_count = @min(count_in_index, table_count); // Both are guesses.
         // The spans of the index leave out some of the rows already.
         const own_share = ordered.search.row_count / @max(table_count, 1);
         const rest = if (ordered.search.is_exact) 1 else @min(1, share / @max(own_share, 1e-9));
         ordered.read_count = 1 / @max(rest, 1e-9);
-        const goal: f64 = @floatFromInt(row_goal);
+        // Rows that are equal for the items that the index knows have to be sorted by the others,
+        // so that all of them are needed.
+        const batch = if (ordered.item_count == items.len) 0 else share *
+            try row_guess.rowsPerKey(condition, items[0..ordered.item_count]);
+        const goal = @max(@as(f64, @floatFromInt(row_goal)), batch);
         const count = @min(ordered.search.row_count, goal * ordered.read_count);
         if (count >= result_count) continue;
         result = ordered;
