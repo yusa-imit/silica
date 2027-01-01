@@ -2235,6 +2235,27 @@ test "vectors in the binary format" {
     );
 }
 
+test "addresses of network cards and amounts of money in the binary format" {
+    try expectTranscript(
+        \\Q CREATE TABLE t (b MACADDR8, m MONEY)
+        \\=> C CREATE TABLE ; Z I
+        \\P s~INSERT INTO t VALUES ($1, $2) RETURNING b::MACADDR AS a, m~
+        \\B ~s~1~#08002bfffe010203§#ffffffffffffff85~1
+        \\D P 
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T a:829:b m:790:b ; D x08002b010203|xffffffffffffff85 ; C INSERT 0 1 ; Z I
+        \\Q SELECT b, m FROM t
+        \\=> T b:774 m:790 ; D 08:00:2b:ff:fe:01:02:03|-$1.23 ; C SELECT 1 ; Z I
+        \\B ~s~1~#08002b0102§#ffffffffffffff85~1
+        \\S
+        \\=> E 08P01 in unnamed portal parameter $1 ; Z I
+        \\B ~s~1~#08002b010203§#ffffffffffffff8500~1
+        \\S
+        \\=> E 22P03 in unnamed portal parameter $2 ; Z I
+    );
+}
+
 test "strings of bits in the binary format" {
     try expectTranscript(
         \\Q CREATE TABLE t (b BIT(4), v BIT VARYING(6))

@@ -2028,6 +2028,25 @@ INSERT INTO events VALUES (
 );
 ```
 
+### Money Type
+
+| Type | Storage | Description |
+|------|---------|-------------|
+| `MONEY` | 10 bytes | An amount with two decimals, up to about 92,233,720,368,547,758: `$1,234.50` |
+
+```sql
+CREATE TABLE plans (name TEXT, price MONEY);
+INSERT INTO plans VALUES ('small', 9.5), ('large', '$1,250.00');
+SELECT name, price * 12 AS year, price / '$9.50'::money AS times FROM plans ORDER BY price;
+SELECT sum(price), sum(price)::numeric FROM plans;
+```
+
+- Integers and NUMERIC become MONEY by themselves, and MONEY becomes NUMERIC. Beside a MONEY in an operator they need a
+  `CAST`: `price > 10::money`, or `price > '10'`.
+- `*` and `/` take a number. A MONEY through another one is a REAL.
+- It has the sign `$`, whatever `lc_monetary` says, and a comma before each three digits. A program that computes with the
+  value in the text is better off with `NUMERIC(12, 2)`.
+
 ### UUID Type
 
 | Type | Storage | Description |
@@ -2072,6 +2091,14 @@ A CIDR is also an INET. They have the order of PostgreSQL: IPv4 first, and a net
 | `inet_merge(a, b)` | The smallest network with both |
 | `inet_same_family(a, b)` | Whether both are IPv4 or both IPv6 |
 | `inet_client_addr()`, `inet_client_port()` | Where the client is. NULL in the shell |
+
+| Type | Storage | Description |
+|------|---------|-------------|
+| `MACADDR` | 8 bytes | The address of a network card: `08:00:2b:01:02:03`, also as `08-00-2b-01-02-03`, `0800.2b01.0203` or `08002b010203` |
+| `MACADDR8` | 10 bytes | The same with eight bytes. Six become eight with `ff:fe` in the middle |
+
+`~a`, `a & b` and `a | b` are for their bytes, `trunc(a)` keeps the three of the maker, and `macaddr8_set7bit(a)` makes
+the address one for IPv6.
 
 ```sql
 CREATE TABLE visits (id INTEGER PRIMARY KEY, ip INET NOT NULL);

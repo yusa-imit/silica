@@ -237,11 +237,11 @@ test "a client can send types that silica does not have" {
     try expectText("1.5", "\x3f\xc0\x00\x00", oid.float4, .binary);
     try expectText("abc", "abc", oid.varchar, .binary);
     try expectText("abc", "abc", 0, .text);
-    try expectText("abc", "abc", macaddr, .text); // It is only a text here.
+    try expectText("abc", "abc", circle, .text); // It is only a text here.
 }
 
-/// The type for the addresses of network cards, which silica does not have.
-const macaddr = 829;
+/// A type that silica does not have.
+const circle = 718;
 
 test "a client can send addresses and networks" {
     try expectText("127.0.0.1", "\x02\x20\x00\x04\x7f\x00\x00\x01", oid.inet, .binary);
@@ -294,7 +294,8 @@ test "bytes that are no value of their type are an error" {
         .{ error.InvalidBinaryValue, "\x02\x21\x00\x04\x7f\x00\x00\x01", oid.inet, .binary },
         .{ error.InvalidBinaryValue, "\x04\x20\x00\x04\x7f\x00\x00\x01", oid.inet, .binary },
         .{ error.InvalidBinaryValue, "\x02\x08\x01\x04\x7f\x00\x00\x01", oid.cidr, .binary },
-        .{ error.UnsupportedBinaryType, "\x08\x00\x2b\x01\x02\x03", macaddr, .binary },
+        .{ error.UnsupportedBinaryType, "\x08\x00\x2b\x01\x02\x03", circle, .binary },
+        .{ error.InvalidValue, "\x08\x00\x2b\x01\x02", 829, .binary },
         .{ error.InvalidValue, "x", oid.int8, .text },
         .{ error.InvalidValue, "2024-01-01 12:00:00+", oid.timestamptz, .text },
         .{ error.InvalidBinaryValue, "\x00\x00\x00\x01", 1016, .binary },

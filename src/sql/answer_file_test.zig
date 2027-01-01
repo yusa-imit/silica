@@ -1024,3 +1024,11 @@ test "a cast of a user with a function works wherever a value gets its type" {
 test "the query of an INSERT knows nothing of the cast of a user behind it" {
     try expectAnswers("own_cast_insert");
 }
+
+test "the addresses of network cards have the answers of PostgreSQL" {
+    try expectAnswers("mac_address");
+}
+
+test "amounts of money have the answers of PostgreSQL" {
+    try expectAnswers("money");
+}

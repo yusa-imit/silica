@@ -23,6 +23,7 @@ const interval_text = @import("interval_text.zig");
 const json = @import("json.zig");
 const cast_failure = @import("cast_failure.zig");
 const json_path = @import("json_path.zig");
+const money = @import("money.zig");
 const network_mod = @import("network.zig");
 const Network = network_mod.Network;
 const numeric_mod = @import("numeric.zig");
@@ -221,7 +222,7 @@ pub const Target = struct {
     pub fn nameInExtension(target: Target) ?[]const u8 {
         if (target.isCaseless()) return "citext";
         const kind = target.extendedKind() orelse return null;
-        return if (kind.isBits()) null else kind.name();
+        return if (kind.isOfSystem()) null else kind.name();
     }
 
     /// If it is one of these, or an array of them.
@@ -401,7 +402,9 @@ pub fn isAssignable(from: Target, to: Target) bool {
     }
     return switch (to.column_type) {
         .text, .citext => true,
-        .integer, .real, .numeric => old == .integer or old == .real or old == .numeric,
+        .integer, .real, .numeric => old == .integer or old == .real or old == .numeric or
+            (to.column_type == .numeric and money.isOwn(from)),
+        .extended => money.isOwn(to) and money.canCast(from, to),
         .date => old == .timestamp or old == .timestamptz,
         .timestamp => old == .date or old == .timestamptz,
         .timestamptz => old == .date or old == .timestamp,
@@ -725,6 +728,10 @@ fn toNumeric(gpa: Allocator, value: Value, modifier: TypeModifier) Error!Numeric
         .integer => |v| .ofInteger(v),
         .real => |v| try sureNumericOfReal(gpa, v),
         .text => |text| try parseNumeric(gpa, text),
+        .extended => |bytes| if (extended.Kind.ofValue(bytes) == .money)
+            money.toNumeric(bytes)
+        else
+            return Error.TypeError,
         else => return Error.TypeError,
     };
     if (modifier.precision == 0) return number;
