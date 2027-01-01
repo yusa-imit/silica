@@ -177,6 +177,36 @@ test "the first rows of a join can have an order by both tables" {
     );
 }
 
+test "a join gets as many rows of the partitions as it needs" {
+    var session: Session = try .init(&.{
+        "CREATE TABLE days (id INTEGER, a INTEGER) PARTITION BY RANGE (id)",
+        "CREATE TABLE days_1 PARTITION OF days FOR VALUES FROM (1) TO (240)",
+        "CREATE TABLE days_2 PARTITION OF days FOR VALUES FROM (240) TO (1000)",
+        "CREATE TABLE tens (id INTEGER PRIMARY KEY)",
+        "INSERT INTO days SELECT i, i FROM generate_series(1, 480) i",
+        "INSERT INTO tens SELECT i * 10 FROM generate_series(1, 100) i",
+        "CREATE INDEX ON days (id)",
+        "ANALYZE",
+    });
+    defer session.deinit();
+    const queries = [_][]const u8{
+        "SELECT d.id FROM days d JOIN tens t ON t.id = d.a ORDER BY d.id LIMIT",
+        "SELECT d.id FROM days d LEFT JOIN tens t ON t.id = d.a WHERE t.id > 0 ORDER BY d.id LIMIT",
+        // Two values for ten rows.
+        "SELECT DISTINCT 10 * ((id + 9) / 10) FROM days ORDER BY 1 LIMIT",
+        "SELECT max(id) FROM days GROUP BY id HAVING id % 10 = 0 ORDER BY id LIMIT",
+    };
+    // For some of these, an index does not pay off any more, so that a partition is sorted.
+    for (1..48) |count| for (queries) |query| {
+        errdefer std.debug.print("{s} {d}\n", .{ query, count });
+        var buffer: [200]u8 = undefined;
+        const text = "SELECT count(*), max(id) FROM ({s} {d}) AS q (id)";
+        const sql = try std.fmt.bufPrint(&buffer, text, .{ query, count });
+        var answer: [20]u8 = undefined;
+        try session.expect(sql, try std.fmt.bufPrint(&answer, "{d}|{d}", .{ count, 10 * count }));
+    };
+}
+
 test "labels of an enum keep their partitions" {
     var session: Session = try .init(&.{
         "CREATE TYPE size AS ENUM ('a', 'z')",

@@ -47,8 +47,13 @@ pub const Reader = struct {
     transaction: u64 = 0,
     command: Command = 0,
 
+    /// Whether it sees the rows that there are without a look at them.
+    pub fn seesAll(self: Reader) bool {
+        return self.transaction == 0;
+    }
+
     pub fn sees(self: Reader, header: RowHeader) bool {
-        if (self.transaction == 0) return true;
+        if (self.seesAll()) return true;
         return header.transaction != self.transaction or header.command < self.command;
     }
 };

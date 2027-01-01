@@ -99,6 +99,8 @@ pub const Archive = struct {
     failure_count: u64 = 0,
     failed_lsn: ?u64 = null,
     failed_at: ?i64 = null,
+    /// When the numbers have begun, if not with the database.
+    began_at: ?i64 = null,
 };
 
 pub const Usage = struct {
@@ -114,9 +116,15 @@ pub const Usage = struct {
     began_at: i64,
     /// What the cache had counted when the numbers began.
     cache_before: Cache = .{},
+    /// The same for what writes pages into the file, and when that was.
+    writer_before: Writer = .{},
+    writer_began_at: ?i64 = null,
 
     /// Pages that were in the cache, and those that came out of the file.
     pub const Cache = struct { hits: u64 = 0, misses: u64 = 0 };
+
+    /// How often the pages of commits went into the file, how many, and how many came out of it.
+    pub const Writer = struct { times: u64 = 0, pages: u64 = 0, read: u64 = 0 };
 
     pub fn init(io: Io) Usage {
         const now = nowIn(io);
@@ -140,6 +148,8 @@ pub const Usage = struct {
         archive: Archive,
         began_at: i64,
         cache_before: Cache,
+        writer_before: Writer,
+        writer_began_at: ?i64,
     };
 
     pub fn read(self: *Usage, io: Io) Shown {
@@ -151,6 +161,8 @@ pub const Usage = struct {
             .archive = self.archive,
             .began_at = self.began_at,
             .cache_before = self.cache_before,
+            .writer_before = self.writer_before,
+            .writer_began_at = self.writer_began_at,
         };
     }
 
@@ -189,6 +201,26 @@ pub const Usage = struct {
         archive.failed_at = now;
     }
 
+    /// Begins the numbers of the archive again. What it has last is still so.
+    pub fn resetArchive(self: *Usage, io: Io) void {
+        const now = nowIn(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.archive.count = 0;
+        self.archive.failure_count = 0;
+        self.archive.began_at = now;
+    }
+
+    /// Begins the numbers of what writes pages into the file again. It has its own, which are
+    /// `writer` now.
+    pub fn resetWriter(self: *Usage, io: Io, writer: Writer) void {
+        const now = nowIn(io);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.writer_before = writer;
+        self.writer_began_at = now;
+    }
+
     /// Begins all numbers again, but for those of the archive. The cache has its own, and has
     /// counted `cache` until now.
     pub fn reset(self: *Usage, io: Io, cache: Cache) void {
@@ -210,6 +242,8 @@ pub const Session = struct {
     usage: *Usage,
     pending: [room]Pending = undefined,
     pending_count: usize = 0,
+    /// What did not fit in there.
+    more: std.AutoHashMapUnmanaged(Tree, Counts) = .empty,
     /// What becomes of the trees that the transaction frees.
     moves: std.ArrayList(Move) = .empty,
     /// Whether a transaction has ended since `begin`.
@@ -228,7 +262,17 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         self.moves.deinit(self.gpa);
+        self.more.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    /// What the transaction has done with a tree until now.
+    pub fn soFar(self: *const Session, tree: Tree) Counts {
+        var counts: Counts = self.more.get(tree) orelse .{};
+        for (self.pending[0..self.pending_count]) |*own| {
+            if (own.tree == tree) counts.add(&own.counts, 0);
+        }
+        return counts;
     }
 
     /// Where to add what the session does with a tree. Valid until the next call.
@@ -241,7 +285,7 @@ pub const Session = struct {
             const known = &self.pending[place];
             if (known.tree == tree) return &known.counts;
         }
-        if (self.pending_count == room) self.giveCounts();
+        if (self.pending_count == room) self.makeRoom();
         const new = &self.pending[self.pending_count];
         self.pending_count += 1;
         new.* = .{ .tree = tree, .counts = .{} };
@@ -321,23 +365,31 @@ pub const Session = struct {
         if (move.to) |to| trees.putAssumeCapacity(to, known.value);
     }
 
-    fn giveCounts(self: *Session) void {
-        self.usage.mutex.lockUncancelable(self.io);
-        defer self.usage.mutex.unlock(self.io);
-        self.giveLocked();
+    fn makeRoom(self: *Session) void {
+        for (self.pending[0..self.pending_count]) |*own| {
+            // Whether there is memory for its numbers is none of the business of a statement.
+            const place = self.more.getOrPut(self.gpa, own.tree) catch continue;
+            if (!place.found_existing) place.value_ptr.* = .{};
+            place.value_ptr.add(&own.counts, 0);
+        }
+        self.pending_count = 0;
     }
 
     fn giveLocked(self: *Session) void {
         if (self.pending_count == 0) return;
         const now = nowIn(self.io);
-        for (self.pending[0..self.pending_count]) |*own| {
-            self.usage.totals.add(&own.counts);
-            // Whether there is memory for its numbers is none of the business of a statement.
-            const place = self.usage.trees.getOrPut(self.gpa, own.tree) catch continue;
-            if (!place.found_existing) place.value_ptr.* = .{};
-            place.value_ptr.add(&own.counts, now);
-        }
+        var more = self.more.iterator();
+        while (more.next()) |own| self.give(own.key_ptr.*, own.value_ptr, now);
+        self.more.clearRetainingCapacity();
+        for (self.pending[0..self.pending_count]) |*own| self.give(own.tree, &own.counts, now);
         self.pending_count = 0;
+    }
+
+    fn give(self: *Session, tree: Tree, counts: *const Counts, now: i64) void {
+        self.usage.totals.add(counts);
+        const place = self.usage.trees.getOrPut(self.gpa, tree) catch return;
+        if (!place.found_existing) place.value_ptr.* = .{};
+        place.value_ptr.add(counts, now);
     }
 };
 

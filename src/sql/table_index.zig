@@ -361,15 +361,7 @@ pub const SpanReader = struct {
 
     /// The next entry. It is valid up to the next call.
     pub fn nextEntry(self: *SpanReader) !?btree.Cursor.LentEntry {
-        while (self.span_index < self.spans.len) {
-            const span = switch (self.direction) {
-                .forward => self.spans[self.span_index],
-                .backward => self.spans[self.spans.len - 1 - self.span_index],
-            };
-            if (self.cursor == null) {
-                self.cursor = .init(self.gpa, &self.tree);
-                try self.start(span);
-            }
+        while (try self.openSpan()) |span| {
             const entry_or_end = switch (self.direction) {
                 .forward => try self.cursor.?.read(),
                 .backward => try self.readBackward(),
@@ -382,6 +374,44 @@ pub const SpanReader = struct {
             self.span_index += 1;
         }
         return null;
+    }
+
+    /// Passes over the next entries, `count_max` at most, and returns how many they were. It stops
+    /// before one with a key longer than `key_length_max`, and at the end of a span: only
+    /// `nextEntry` tells whether there are more.
+    pub fn pass(self: *SpanReader, count_max: u64, key_length_max: usize) !u64 {
+        const span = try self.openSpan() orelse return 0;
+        var count: u64 = 0;
+        while (count < count_max) {
+            try interrupt.goOn();
+            const passable: btree.Cursor.Passable = .{
+                .count_max = count_max - count,
+                .low = span.low,
+                .high = span.high,
+                .key_length_max = key_length_max,
+            };
+            const passed = switch (self.direction) {
+                .forward => try self.cursor.?.passForward(&passable),
+                .backward => try self.cursor.?.passBackward(&passable),
+            };
+            if (passed == 0) break;
+            count += passed;
+        }
+        return count;
+    }
+
+    /// The span that is read now, with a cursor in it. Null if all have been read.
+    fn openSpan(self: *SpanReader) !?Span {
+        if (self.span_index == self.spans.len) return null;
+        const span = switch (self.direction) {
+            .forward => self.spans[self.span_index],
+            .backward => self.spans[self.spans.len - 1 - self.span_index],
+        };
+        if (self.cursor == null) {
+            self.cursor = .init(self.gpa, &self.tree);
+            try self.start(span);
+        }
+        return span;
     }
 
     fn readBackward(self: *SpanReader) !?btree.Cursor.LentEntry {

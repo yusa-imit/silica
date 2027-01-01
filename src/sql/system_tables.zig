@@ -29,6 +29,7 @@ pub const Table = struct {
         return switch (self.id) {
             .pg_locks,
             .pg_cursors,
+            .pg_file_settings,
             .pg_prepared_statements,
             .pg_roles,
             .pg_settings,
@@ -40,6 +41,7 @@ pub const Table = struct {
             .pg_stat_database,
             .pg_stat_replication,
             .pg_stat_wal_receiver,
+            .pg_stat_xact_all_tables,
             .pg_stats,
             .pg_timezone_abbrevs,
             .pg_timezone_names,
@@ -197,6 +199,7 @@ pub const Id = enum {
     pg_user_mapping,
     pg_locks,
     pg_cursors,
+    pg_file_settings,
     pg_prepared_statements,
     pg_roles,
     pg_settings,
@@ -208,6 +211,7 @@ pub const Id = enum {
     pg_stat_database,
     pg_stat_replication,
     pg_stat_wal_receiver,
+    pg_stat_xact_all_tables,
     pg_stats,
     pg_timezone_abbrevs,
     pg_timezone_names,
@@ -483,6 +487,10 @@ pub const tables = [_]Table{
         \\name text?, statement text?, is_holdable bool?, is_binary bool?, is_scrollable bool?,
         \\creation_time timestamptz?
     ),
+    .of(.pg_file_settings, 12110,
+        \\sourcefile text?, sourceline int4?, seqno int4?, name text?, setting text?,
+        \\applied bool?, error text?
+    ),
     .of(.pg_prepared_statements, 12095,
         \\name text?, statement text?, prepare_time timestamptz?, parameter_types regtype[]?,
         \\result_types regtype[]?, from_sql bool?, generic_plans int8?, custom_plans int8?
@@ -553,6 +561,11 @@ pub const tables = [_]Table{
         \\last_msg_send_time timestamptz?, last_msg_receipt_time timestamptz?,
         \\latest_end_lsn pg_lsn?, latest_end_time timestamptz?, slot_name text?,
         \\sender_host text?, sender_port int4?, conninfo text?
+    ),
+    .of(.pg_stat_xact_all_tables, 12147,
+        \\relid oid?, schemaname name?, relname name?, seq_scan int8?, seq_tup_read int8?,
+        \\idx_scan int8?, idx_tup_fetch int8?, n_tup_ins int8?, n_tup_upd int8?, n_tup_del int8?,
+        \\n_tup_hot_upd int8?, n_tup_newpage_upd int8?
     ),
     .of(.pg_stats, 12053,
         \\schemaname name?, tablename name?, attname name?, inherited bool?, null_frac float4?,

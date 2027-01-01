@@ -69,6 +69,8 @@ pub const Schema = enum(u32) {
 pub const owner = 10;
 /// The one database that a file is.
 pub const database_number = 5;
+/// Of `pg_default`. The next one is `pg_global`.
+pub const first_tablespace = 1663;
 /// The name of that role, and of the database.
 pub const own_name = privilege.own_name;
 
@@ -193,6 +195,7 @@ pub const Snapshot = struct {
             const has_more = known.rows.get(.pg_settings) != null or
                 known.rows.get(.pg_locks) != null or
                 known.rows.get(.pg_cursors) != null or
+                known.rows.get(.pg_file_settings) != null or
                 known.rows.get(.pg_prepared_statements) != null or
                 known.rows.get(.pg_stat_activity) != null or
                 known.rows.get(.pg_stat_all_indexes) != null or
@@ -202,6 +205,7 @@ pub const Snapshot = struct {
                 known.rows.get(.pg_stat_database) != null or
                 known.rows.get(.pg_stat_replication) != null or
                 known.rows.get(.pg_stat_wal_receiver) != null or
+                known.rows.get(.pg_stat_xact_all_tables) != null or
                 known.rows.get(.pg_stats) != null or // As far as the user may read the tables.
                 known.rows.get(.pg_timezone_abbrevs) != null or
                 known.rows.get(.pg_timezone_names) != null;

@@ -912,8 +912,8 @@ const Grouping = struct {
     }
 };
 
-/// GROUP BY. Reads all rows and gives one row for each group, in the order of the keys. In memory
-/// are only the groups, and the values that a function has to sort.
+/// GROUP BY. Gives one row for each group, in the order of the keys, or in that of the rows if they
+/// have one. In memory are only the groups, and the values that a function has to sort.
 pub const AggregateOp = struct {
     /// For expressions that read the clock or randomness, e.g. now() and random().
     io: Io,
@@ -932,7 +932,11 @@ pub const AggregateOp = struct {
     shared_names: SharedNames = .{},
     result_rows: std.ArrayList(Row) = .empty,
     index: usize = 0,
-    is_materialized: bool = false,
+    /// The places of the keys that the rows are sorted by, if somebody wants only the first groups:
+    /// the groups come as soon as they are complete then. Empty if the rows have no order.
+    sorted_places: []const usize = &.{},
+    work: ?Work = null,
+    is_done: bool = false,
 
     pub fn init(
         io: Io,
@@ -950,51 +954,134 @@ pub const AggregateOp = struct {
         };
     }
 
-    fn materialize(self: *AggregateOp) ExecError!void {
+    /// What is in memory while the operator reads rows.
+    const Work = struct {
+        /// For what all groups share.
+        shared: std.heap.ArenaAllocator,
+        glance: sort_key.Glance,
+        /// For the groups.
+        arena: std.heap.ArenaAllocator,
+        groupings: []Grouping = &.{},
+
+        /// No group that was there is needed any more.
+        fn forgetGroups(self: *Work) void {
+            for (self.groupings) |*grouping| for (grouping.groups.items) |group| {
+                for (group.calls) |*call| call.accumulator.deinit();
+            };
+            self.groupings = &.{};
+            _ = self.arena.reset(.retain_capacity);
+        }
+    };
+
+    fn begin(self: *AggregateOp) ExecError!void {
         assert(self.names.len == 0);
         const gpa = self.allocator;
         self.names = try self.columns(gpa);
-
-        var arena_state: std.heap.ArenaAllocator = .init(gpa);
-        defer arena_state.deinit();
-        const arena = arena_state.allocator();
-        const evaluator: Evaluator = .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
-        // A group needs them.
-        try self.openOwn(arena, evaluator);
-        defer self.own = &.{};
-        const groupings = try self.openGroupings(arena);
-        defer for (groupings) |*grouping| for (grouping.groups.items) |group| {
-            for (group.calls) |*call| call.accumulator.deinit();
+        self.work = .{
+            .shared = .init(gpa),
+            .glance = .{ .values = &.{}, .are_lent = &.{} },
+            .arena = .init(gpa),
         };
+        const work = &self.work.?;
+        const shared = work.shared.allocator();
+        work.glance = try .init(shared, self.group_by.len);
+        try self.openOwn(shared); // A group needs them.
+        work.groupings = try self.openGroupings(work.arena.allocator());
+    }
 
-        var glance: sort_key.Glance = .{
-            .values = try arena.alloc(Value, self.group_by.len),
-            .are_lent = try arena.alloc(bool, self.group_by.len),
-        };
-        while (try self.input.lend()) |next_row| {
+    fn end(self: *AggregateOp) void {
+        const work = if (self.work) |*work| work else return;
+        work.forgetGroups();
+        work.arena.deinit();
+        work.shared.deinit();
+        self.own = &.{};
+        self.work = null;
+    }
+
+    fn evaluator(self: *const AggregateOp) Evaluator {
+        return .{ .io = self.io, .gpa = self.allocator, .catalog = self.catalog };
+    }
+
+    /// Reads rows until there are groups that no other row can belong to. These are all groups if
+    /// the rows have no order.
+    fn readGroups(self: *AggregateOp) ExecError!void {
+        if (self.work == null) try self.begin();
+        const work = &self.work.?;
+        if (self.onlyCounts()) {
+            try self.countRows(work.groupings[0].groups.items[0]);
+        } else while (try self.input.lend()) |next_row| {
             var row = next_row;
             defer row.deinit();
-            defer glance.forget(gpa);
-            const keys = try evaluator.look(&glance, self.group_by, &row);
-            for (groupings) |*grouping| {
-                const group = try self.groupOf(arena, grouping, keys);
-                for (group.calls, self.aggregates) |*call, *expr| {
-                    if (expr.func != .grouping) try call.add(evaluator, arena, expr, &row);
-                }
+            defer work.glance.forget(self.allocator);
+            const keys = try self.evaluator().look(&work.glance, self.group_by, &row);
+            const is_complete = self.startsNext(keys);
+            if (is_complete) try self.finishGroups();
+            try self.addToGroups(keys, &row);
+            if (is_complete) return;
+        }
+        try self.finishGroups();
+        self.is_done = true;
+        self.end();
+    }
+
+    /// Whether the groups so far are complete when a row with these keys comes.
+    fn startsNext(self: *const AggregateOp, keys: []const Value) bool {
+        if (self.sorted_places.len == 0) return false;
+        const groups = self.work.?.groupings[0].groups.items;
+        if (groups.len == 0) return false;
+        return Group.compare(self.sorted_places, groups[0].keys, keys) != .eq;
+    }
+
+    fn addToGroups(self: *AggregateOp, keys: []const Value, row: *const Row) ExecError!void {
+        const work = &self.work.?;
+        const arena = work.arena.allocator();
+        for (work.groupings) |*grouping| {
+            const group = try self.groupOf(arena, grouping, keys);
+            for (group.calls, self.aggregates) |*call, *expr| {
+                if (expr.func == .grouping) continue;
+                try call.add(self.evaluator(), arena, expr, row);
             }
         }
-        for (groupings) |*grouping| {
+    }
+
+    /// Makes the rows of the groups, and begins anew.
+    fn finishGroups(self: *AggregateOp) ExecError!void {
+        const work = &self.work.?;
+        for (work.groupings) |*grouping| {
             const groups = grouping.groups.items;
-            try stable_sort.sort(*Group, gpa, groups, grouping.set, Group.lessThan);
+            try stable_sort.sort(*Group, self.allocator, groups, grouping.set, Group.lessThan);
             for (groups) |group| {
                 try interrupt.goOn();
                 try self.addResult(grouping.set, group);
             }
         }
-        self.is_materialized = true;
+        work.forgetGroups();
+        if (self.sorted_places.len == 0) return;
+        work.groupings = try self.openGroupings(work.arena.allocator());
     }
 
-    fn openOwn(self: *AggregateOp, arena: Allocator, evaluator: Evaluator) ExecError!void {
+    /// Whether the result is nothing but the number of rows: `SELECT count(*) FROM t`.
+    fn onlyCounts(self: *const AggregateOp) bool {
+        if (self.group_by.len > 0 or self.grouping_sets != null) return false;
+        for (self.aggregates) |*expr| {
+            if (expr.func != .count_star or expr.filter != null) return false;
+        }
+        return true;
+    }
+
+    fn countRows(self: *AggregateOp, group: *Group) ExecError!void {
+        while (true) {
+            var count = try self.input.skip(std.math.maxInt(u32));
+            if (count == 0) {
+                var row = try self.input.lend() orelse return;
+                row.deinit();
+                count = 1;
+            }
+            for (group.calls) |*call| call.accumulator.count += @intCast(count);
+        }
+    }
+
+    fn openOwn(self: *AggregateOp, arena: Allocator) ExecError!void {
         const has_own = for (self.aggregates) |*expr| {
             if (expr.func == .own) break true;
         } else false;
@@ -1004,7 +1091,7 @@ pub const AggregateOp = struct {
             to.* = if (expr.func != .own)
                 null
             else
-                try OwnAggregate.open(arena, evaluator, expr.own_name);
+                try OwnAggregate.open(arena, self.evaluator(), expr.own_name);
         }
         self.own = own;
     }
@@ -1104,13 +1191,18 @@ pub const AggregateOp = struct {
     }
 
     pub fn next(self: *AggregateOp) ExecError!?Row {
-        if (!self.is_materialized) try self.materialize();
-        if (self.index >= self.result_rows.items.len) return null;
+        while (self.index >= self.result_rows.items.len) {
+            if (self.is_done) return null;
+            self.result_rows.clearRetainingCapacity();
+            self.index = 0;
+            try self.readGroups();
+        }
         defer self.index += 1;
         return self.result_rows.items[self.index];
     }
 
     pub fn close(self: *AggregateOp) void {
+        self.end();
         self.shared_names.close();
         for (self.result_rows.items[self.index..]) |*row| row.deinit();
         self.result_rows.deinit(self.allocator);

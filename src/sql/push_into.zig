@@ -92,6 +92,24 @@ pub fn orderInside(
     return if (finder.is_known and finder.outer.items.len == 0) result else null;
 }
 
+/// The same for a SELECT list and an ORDER BY that reads its places.
+pub fn orderOfInput(
+    arena: *ast.AstArena,
+    project: *const PlanNode.Project,
+    items: []const ast.OrderByItem,
+) Allocator.Error!?[]const ast.OrderByItem {
+    const self: Mover = .{ .arena = arena };
+    const outputs = try self.outputsOf(project) orelse return null;
+    var filler: Filler = .{ .arena = arena, .outputs = outputs };
+    const result = try arena.allocator().dupe(ast.OrderByItem, items);
+    for (result) |*item| {
+        const expr = rewrite.bare(item.expr);
+        if (expr.* != .column_ref or select_plan.placeOfName(expr.column_ref) == null) return null;
+        item.expr = try filler.expr(expr);
+    }
+    return result;
+}
+
 /// The names of what a condition reads of a row around the statement begin with this.
 pub const outer_mark = "\x00outer";
 

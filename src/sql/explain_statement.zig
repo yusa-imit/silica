@@ -248,6 +248,7 @@ const Tree = struct {
                 try out.print("{s}{s}", .{ method, words });
             },
             .hash_aggregate => try out.writeAll("HashAggregate"),
+            .group_aggregate => try out.writeAll("GroupAggregate"),
             .grouping_sets => try out.writeAll(strategyOf(node).name),
             .set_op => try out.print("HashSetOp {s}", .{node.operation}),
             .modify_table => try out.writeAll(node.operation),
@@ -290,6 +291,7 @@ const Tree = struct {
         const strategy: ?[]const u8 = switch (kind) {
             .aggregate => "Plain",
             .hash_aggregate, .set_op => "Hashed",
+            .group_aggregate => "Sorted",
             .grouping_sets => strategyOf(node).word,
             else => null,
         };
@@ -533,7 +535,7 @@ fn nameOf(kind: explain.Kind) []const u8 {
         .hash_join => "Hash Join",
         .sort => "Sort",
         .incremental_sort => "Incremental Sort",
-        .aggregate, .hash_aggregate, .grouping_sets => "Aggregate",
+        .aggregate, .hash_aggregate, .group_aggregate, .grouping_sets => "Aggregate",
         .unique => "Unique",
         .limit => "Limit",
         .append => "Append",
