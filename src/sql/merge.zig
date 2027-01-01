@@ -292,12 +292,12 @@ pub const Merge = struct {
             .nothing => {},
             .delete => {
                 const policies = self.delete_policies;
-                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                try self.db.checkPolicies(scratch, target, .changed, policies, stored.values);
                 _ = try writer.delete(stored.*);
             },
             .update => |update| {
                 const policies = target.conditions;
-                try self.db.checkPolicies(scratch, target, policies, stored.values);
+                try self.db.checkPolicies(scratch, target, .changed, policies, stored.values);
                 const found = try writer.update(
                     stored.*,
                     update.assignments,
@@ -306,7 +306,7 @@ pub const Merge = struct {
                 );
                 const values = found orelse return;
                 if (self.readable) |condition| {
-                    try self.db.checkPolicies(scratch, target, &.{condition}, values);
+                    try self.db.checkPolicies(scratch, target, .new, &.{condition}, values);
                 }
             },
             .insert => unreachable, // The parser refuses it here.

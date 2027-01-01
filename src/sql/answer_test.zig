@@ -472,16 +472,16 @@ test "a condition is a BOOLEAN" {
         .{ error.AnalysisError, "SELECT count(*) FILTER (WHERE id) FROM t" },
         .{ error.AnalysisError, "SELECT count(*) FROM t HAVING 1" },
         .{ error.AnalysisError, "SELECT t.id FROM t JOIN t u ON t.id" },
-        .{ error.TypeError, "SELECT t.id FROM t JOIN t u ON t.id + 1" },
-        .{ error.TypeError, "SELECT t.id FROM t LEFT JOIN t u ON (SELECT u.id)" },
-        .{ error.TypeError, "SELECT count(*) FROM t HAVING count(*)" },
-        .{ error.TypeError, "SELECT id FROM t WHERE upper(s)" },
-        .{ error.TypeError, "SELECT id FROM t WHERE (SELECT 1)" },
-        .{ error.TypeError, "SELECT id FROM t WHERE id = 1 AND id + 1" },
-        .{ error.TypeError, "SELECT CASE WHEN lower(s) THEN 1 END FROM t" },
-        .{ error.TypeError, "SELECT count(*) FILTER (WHERE id + 1) FROM t" },
+        .{ error.InvalidValue, "SELECT t.id FROM t JOIN t u ON t.id + 1" },
+        .{ error.InvalidValue, "SELECT t.id FROM t LEFT JOIN t u ON (SELECT u.id)" },
+        .{ error.InvalidValue, "SELECT count(*) FROM t HAVING count(*)" },
+        .{ error.InvalidValue, "SELECT id FROM t WHERE upper(s)" },
+        .{ error.InvalidValue, "SELECT id FROM t WHERE (SELECT 1)" },
+        .{ error.InvalidValue, "SELECT id FROM t WHERE id = 1 AND id + 1" },
+        .{ error.InvalidValue, "SELECT CASE WHEN lower(s) THEN 1 END FROM t" },
+        .{ error.InvalidValue, "SELECT count(*) FILTER (WHERE id + 1) FROM t" },
         .{ error.TypeError, "SELECT bool_and(id) FROM t" },
-        .{ error.TypeMismatch, "DELETE FROM t WHERE id - 1" },
+        .{ error.InvalidValue, "DELETE FROM t WHERE id - 1" },
         .{ error.InvalidValue, "SELECT id FROM t WHERE 'a'" },
     };
     for (refused) |case| try session.expectError(case[0], case[1]);
@@ -1646,7 +1646,7 @@ test "a column that has no single value in its group is an error" {
     try session.expectError(error.AnalysisError, "SELECT max(x, id) FROM a");
     try session.expectError(error.AnalysisError, "SELECT sum() FROM a");
     try session.expectError(error.AnalysisError, "SELECT count() FROM a");
-    try session.expectError(error.TypeError, "SELECT sum(g) FROM a");
+    try session.expectError(error.InvalidValue, "SELECT sum(g) FROM a");
     try session.expectError(error.TypeError, "SELECT sum(d) FROM a");
     try session.expectError(error.DivisionByZero, "SELECT sum(x / 0) FROM a");
 }
@@ -2544,7 +2544,7 @@ test "sums and averages are exact, and too large ones are errors" {
     );
     try session.expectError(error.ValueOutOfRange, "SELECT sum(i * 9223372036854775807) FROM m");
     try session.expectError(error.DivisionByZero, "SELECT sum(1 / (i - 1)) FROM m");
-    try session.expectError(error.TypeError, "SELECT sum(1) FROM m HAVING sum(true) > 1");
+    try session.expectError(error.InvalidValue, "SELECT sum(1) FROM m HAVING sum(true) > 1");
 
     // A statement with an error in one row changes none.
     try session.expectError(error.DivisionByZero, "UPDATE m SET i = 10 / (i - 4)");

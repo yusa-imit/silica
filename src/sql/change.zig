@@ -487,7 +487,9 @@ const Change = struct {
         else
             try self.statement.openTarget(insert.table, .{
                 .kind = .insert,
-                .reads_rows = insert.returning != null,
+                // `ON CONFLICT (id)` looks for the row that is there.
+                .reads_rows = insert.returning != null or
+                    (insert.on_conflict != null and insert.on_conflict.?.conflict_target != null),
             }, .change);
         self.target.overriding = insert.overriding;
         self.work = .insert;

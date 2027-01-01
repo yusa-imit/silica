@@ -208,3 +208,48 @@ RESET ROLE;
 DROP TABLE t CASCADE;
 DROP OWNED BY eve, fay;
 DROP ROLE eve, fay;
+-- ON CONFLICT with a target looks for the row that is there, so the new row has to be one that the
+-- role can read.
+CREATE ROLE gil;
+CREATE TABLE t (id INT PRIMARY KEY, a INT);
+INSERT INTO t VALUES (1, 1), (2, 2);
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+CREATE POLICY p ON t FOR INSERT TO gil WITH CHECK (a < 50);
+CREATE POLICY q ON t FOR SELECT TO gil USING (a < 5);
+CREATE POLICY r ON t FOR UPDATE TO gil USING (a < 10) WITH CHECK (a < 30);
+GRANT ALL ON t TO gil;
+CREATE VIEW v WITH (security_invoker) AS SELECT * FROM t;
+GRANT ALL ON v TO gil;
+SET ROLE gil;
+INSERT INTO t VALUES (3, 9);
+INSERT INTO t VALUES (4, 9) ON CONFLICT DO NOTHING;
+INSERT INTO t VALUES (5, 9) ON CONFLICT (id) DO NOTHING;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (5, 9) ON CONFLICT ON CONSTRAINT t_pkey DO NOTHING;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1, 9) ON CONFLICT (id) DO NOTHING;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO v VALUES (5, 9) ON CONFLICT (id) DO NOTHING;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (6, 9) ON CONFLICT (id) DO UPDATE SET a = 3;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (1, 3) ON CONFLICT (id) DO UPDATE SET a = 9;
+--> ERROR 42501: new row violates row-level security policy for table "t"
+INSERT INTO t VALUES (3, 3) ON CONFLICT (id) DO UPDATE SET a = 1;
+--> ERROR 42501: new row violates row-level security policy (USING expression) for table "t"
+INSERT INTO t VALUES (7, 4) ON CONFLICT (id) DO UPDATE SET a = 1;
+INSERT INTO t VALUES (8, 4) ON CONFLICT (id) DO NOTHING;
+INSERT INTO t SELECT 9, 9 WHERE false ON CONFLICT (id) DO NOTHING;
+RESET ROLE;
+ALTER TABLE t DISABLE ROW LEVEL SECURITY;
+SELECT * FROM t ORDER BY id;
+--> 1|1
+--> 2|2
+--> 3|9
+--> 4|9
+--> 7|4
+--> 8|4
+DROP TABLE t CASCADE;
+--> NOTICE: drop cascades to view v
+DROP OWNED BY gil;
+DROP ROLE gil;

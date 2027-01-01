@@ -1275,6 +1275,8 @@ class Generator:
                         Node("run", f"INSERT INTO {name} VALUES {{0}}", [self.row(table, i)])
                     )
             self.tables.append(table)
+            if self.random.random() < 0.3:
+                statements += self.more_rows(table)
         for table in self.tables:
             if self.random.random() < 0.25:
                 statements += self.triggers(table)
@@ -1291,6 +1293,20 @@ class Generator:
             statements.append(Node("run", f"SET ROLE {READER}"))
         elif self.random.random() < 0.25:
             statements += self.stored_view()
+        return statements
+
+    def more_rows(self, table):
+        """Mixes the values of the rows, for the ways to read and to join that only pay for many."""
+        names = ["id"] + [column for column, _ in table.columns[1:]]
+        values = ["100 + row_number() OVER (ORDER BY a.id, b.id)"]
+        values += [f"{self.random.choice('ab')}.{name}" for name in names[1:]]
+        text = f"INSERT INTO {table.name} ({', '.join(names)}) SELECT {', '.join(values)}"
+        text += f" FROM {table.name} a, {table.name} b"
+        text += f" WHERE (a.id * 7 + b.id) % {self.random.choice([2, 3, 5])} = 0"
+        text += f" ORDER BY a.id, b.id LIMIT {self.random.choice([50, 90, 150])}"
+        statements = [Node("run", text + " ON CONFLICT DO NOTHING")]
+        if self.random.random() < 0.5:
+            statements.append(Node("run", f"ANALYZE {table.name}"))
         return statements
 
     def policies(self):
