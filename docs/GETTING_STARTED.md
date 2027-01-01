@@ -36,6 +36,13 @@ the shell start with a point, and `.help` lists them:
 - `.import people.csv users` reads rows from a CSV file into a table.
 - `.quit` closes the database.
 
+The arrow keys go through a statement and bring back the ones before it, also those of earlier days. Tab
+completes keywords, functions, commands, and the names of tables and columns. Enter goes to the next line until
+the statement has its `;`. Ctrl+C clears what you have typed, or stops the statement that runs.
+
+The statements are kept in `.silica_history` in your home directory, which nobody else can read. Those with a
+password are not. `SILICA_HISTORY` names another file, and none if it is empty.
+
 ## SQL
 
 The SQL is the one of PostgreSQL as far as it goes. The [SQL Reference](SQL_REFERENCE.md) has all of it.

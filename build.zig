@@ -126,6 +126,7 @@ pub fn build(b: *std.Build) void {
     cli_test_mod.addImport("synod_strata", synod_strata_mod);
     const cli_unit_tests = b.addTest(.{
         .root_module = cli_test_mod,
+        .filters = test_filters,
     });
     const run_cli_unit_tests = b.addRunArtifact(cli_unit_tests);
 
@@ -191,7 +192,7 @@ pub fn build(b: *std.Build) void {
     output_options.addOptionPath("shell_exe", cli_exe.getEmittedBin());
     const output_tests = b.addTest(.{
         .root_module = b.createModule(.{
-            .root_source_file = b.path("tests/shell/output_test.zig"),
+            .root_source_file = b.path("tests/shell/process_test.zig"),
             .target = target,
             .optimize = optimize,
             .imports = &.{.{ .name = "options", .module = output_options.createModule() }},
@@ -218,6 +219,7 @@ pub fn build(b: *std.Build) void {
     server_test_step.dependOn(&run_server_tests.step);
 
     const shell_test_step = b.step("test-shell", "Run the tests of the shell only");
+    shell_test_step.dependOn(&run_cli_unit_tests.step);
     for ([_]*std.Build.Step{ &shell_test.step, &pipe_test.step, &run_output_tests.step }) |step| {
         shell_test_step.dependOn(step);
     }

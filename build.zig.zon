@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
         .sailor = .{
-            .url = "https://github.com/yusa-imit/sailor/archive/refs/tags/v4.0.0.tar.gz",
-            .hash = "sailor-4.0.0-53_z3GIUVwAna274L31SiGJnj8YNOWcVw3liLHimKpSr",
+            .url = "https://github.com/yusa-imit/sailor/archive/541f390c500c102ff6f87cddd2eeb74c2e1da44d.tar.gz",
+            .hash = "sailor-4.0.0-53_z3EQVHwCwwtkTSe0BJLbdEWt_iOWyXNsz0SQ4BHhX",
         },
         .strata = .{
             // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, one
