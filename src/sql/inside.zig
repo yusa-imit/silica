@@ -247,6 +247,7 @@ pub const Guard = struct {
     notifications: Listener.Mark,
     cursors: u64,
     waiting: ?deferred.Deferred.Mark,
+    usage: usize,
 
     pub fn begin(db: *Database) EngineError!Guard {
         return .{
@@ -256,6 +257,7 @@ pub const Guard = struct {
             .notifications = db.listener.mark(),
             .cursors = db.cursors.mark(),
             .waiting = if (db.current_txn) |*txn| txn.deferred.mark() else null,
+            .usage = db.usage.mark(),
         };
     }
 
@@ -271,6 +273,7 @@ pub const Guard = struct {
         db.advisory_locks.giveBackTo(db.io, self.advisory_locks);
         db.listener.rollbackTo(self.notifications);
         if (self.waiting) |place| db.current_txn.?.deferred.rollbackTo(place);
+        db.usage.rollbackTo(self.usage);
     }
 
     /// The changes that are left stay.

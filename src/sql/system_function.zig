@@ -54,6 +54,7 @@ const system_rows = @import("system_rows.zig");
 const system_text = @import("system_text.zig");
 const system_types = @import("system_types.zig");
 const temporary = @import("temporary.zig");
+const usage_rows = @import("usage_rows.zig");
 const uuid_function = @import("uuid_function.zig");
 const Target = cast.Target;
 
@@ -316,6 +317,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         3,
         boolean,
     ) },
+    .{ "pg_conf_load_time", stable(usage_rows.startTime, &.{}, 0, moment) },
     .{ "pg_conversion_is_visible", visible() },
     .{ "pg_encoding_to_char", call(.encoding_name, &.{integer}, 1, own_name) },
     .{ "pg_function_is_visible", visible() },
@@ -375,6 +377,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
         1,
         objectTarget(.regclass),
     ) },
+    .{ "pg_postmaster_start_time", stable(usage_rows.startTime, &.{}, 0, moment) },
     .{ "pg_relation_is_publishable", call(.is_table, &.{relation}, 1, boolean) },
     .{ "pg_relation_is_updatable", call(.updatable, &.{ relation, boolean }, 2, integer) },
     .{ "pg_relation_size", sizeOf(.{ .size = .one }) },
@@ -397,6 +400,7 @@ const functions = std.StaticStringMapWithEql(Function, std.ascii.eqlIgnoreCase).
     .{ "pg_ts_dict_is_visible", visible() },
     .{ "pg_ts_parser_is_visible", visible() },
     .{ "pg_ts_template_is_visible", visible() },
+    .{ "pg_stat_reset", changing(usage_rows.reset, &.{}, 0, plain_text) },
     .{ "pg_table_size", sizeOf(.{ .size = .table }) },
     .{ "pg_tablespace_location", absent },
     .{ "pg_terminate_backend", call(.{ .ask = .leave }, &.{ integer, bigint }, 1, boolean) },

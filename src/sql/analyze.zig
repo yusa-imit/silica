@@ -44,6 +44,7 @@ pub fn analyze(db: *Database, name: []const u8) EngineError!void {
     var facts: stats.TableStats = .init(db.io, @intFromFloat(@round(sample.row_count)));
     facts.page_count = sample.leaf_count;
     db.catalog.createTableStats(name, facts) catch |err| return Database.catalogError(err);
+    if (!table.isPartitioned()) db.usage.noteAnalyze(table.data_root_page_id);
     if (sample.rows.items.len == 0) return;
     var arena_state: std.heap.ArenaAllocator = .init(db.allocator);
     defer arena_state.deinit();

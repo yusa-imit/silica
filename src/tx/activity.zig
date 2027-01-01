@@ -49,6 +49,22 @@ pub const Facts = struct {
     transaction_began_at: ?i64 = null,
     query_began_at: ?i64 = null,
     state_began_at: i64,
+    // How long the session was in these states before, in microseconds.
+    active_micros: i64 = 0,
+    idle_in_transaction_micros: i64 = 0,
+
+    fn go(self: *Facts, state: State, now: i64) void {
+        const time = @max(now - self.state_began_at, 0);
+        switch (self.state) {
+            .active => self.active_micros += time,
+            .idle => {},
+            .idle_in_transaction,
+            .idle_in_failed_transaction,
+            => self.idle_in_transaction_micros += time,
+        }
+        self.state = state;
+        self.state_began_at = now;
+    }
 };
 
 pub const Activity = struct {
@@ -96,8 +112,7 @@ pub const Activity = struct {
         const facts = &self.facts;
         facts.query.set(text);
         facts.query_began_at = now;
-        facts.state_began_at = now;
-        facts.state = .active;
+        facts.go(.active, now);
     }
 
     pub fn beginTransaction(self: *Activity, io: Io, moment: i64) void {
@@ -114,8 +129,7 @@ pub const Activity = struct {
         defer self.mutex.unlock(io);
         const facts = &self.facts;
         assert(facts.wait == null);
-        facts.state = state;
-        facts.state_began_at = now;
+        facts.go(state, now);
         if (state == .idle) facts.transaction_began_at = null;
     }
 

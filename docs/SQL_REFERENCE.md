@@ -3047,6 +3047,8 @@ the session that is changing something, and fails in a transaction that is READ 
 | `uuid_extract_timestamp(uuid)` | The time in a UUID of the version 1 or 7 | `uuid_extract_timestamp(uuidv7())` → 2026-12-30 ... |
 | `uuid_extract_version(uuid)` | The version of a UUID | `uuid_extract_version(uuidv7())` → 7 |
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
+| `pg_postmaster_start_time()` | When the database was opened | `pg_postmaster_start_time()` → 2027-01-31 09:00:00+00 |
+| `pg_stat_reset()` | Begins the numbers of [the statistics](OPERATIONS_GUIDE.md#4-what-is-used) again, only for a superuser | `pg_stat_reset()` |
 | `pg_backend_pid()` | The number of the session, as in `pg_locks`, for [stopping its statement](#stopping-a-statement) | `pg_backend_pid()` → 3 |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
 | `pg_table_size(table)` | The bytes of a table, without its indexes | `pg_table_size('users')` → 4096 |
@@ -4372,7 +4374,8 @@ sees its own changes there.
 | `pg_prepared_statements` | The statements of the session that have a name, see [PREPARE](#prepare-and-execute) |
 | `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
-| `pg_stats`, `pg_stat_user_tables`, `pg_stat_user_indexes` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out. The columns that count reads and writes are NULL |
+| `pg_stats` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out |
+| `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_archiver`, `pg_stat_bgwriter` | What statements have read and changed, see the [Operations Guide](OPERATIONS_GUIDE.md#4-what-is-used) |
 | `pg_locks` | The [advisory locks](#advisory-locks) of all sessions |
 
 Others, such as `pg_publication`, are there and have no rows. The number of a table comes from its

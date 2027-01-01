@@ -19,6 +19,7 @@ const pages_mod = @import("pages.zig");
 const quorum_mod = @import("quorum.zig");
 const SchemaClock = @import("schema_clock.zig").SchemaClock;
 const Statistics = @import("../tx/statement_statistics.zig").Statistics;
+const Usage = @import("../tx/usage.zig").Usage;
 
 const Allocator = std.mem.Allocator;
 const FileInfo = file_info.FileInfo;
@@ -89,6 +90,8 @@ pub const Storage = struct {
     channels: Channels = .{},
     /// For `pg_stat_statements`.
     statistics: Statistics = .{},
+    /// For the views about what the sessions do, such as `pg_stat_database`.
+    usage: Usage,
     /// Moves with every commit of a session, or of another server, that changes the schema.
     schema_clock: SchemaClock = .{},
     /// Set if other servers have the same data, before any session that uses it is opened.
@@ -157,7 +160,7 @@ pub const Storage = struct {
     fn openMemory(io: Io, gpa: Allocator, path: []const u8, options: Options) !*Storage {
         const self = try gpa.create(Storage);
         errdefer gpa.destroy(self);
-        self.* = .init(gpa, null, try gpa.dupe(u8, path), options);
+        self.* = .init(io, gpa, null, try gpa.dupe(u8, path), options);
         errdefer gpa.free(self.path);
         try self.store.open_memory(gpa, storeOptions(options));
         errdefer self.store.close(io);
@@ -172,7 +175,7 @@ pub const Storage = struct {
         errdefer dir.close(io);
         const self = try gpa.create(Storage);
         errdefer gpa.destroy(self);
-        self.* = .init(gpa, dir, try gpa.dupe(u8, path), options);
+        self.* = .init(io, gpa, dir, try gpa.dupe(u8, path), options);
         errdefer gpa.free(self.path);
         const name = std.fs.path.basename(self.path);
         self.store.open(io, gpa, dir, name, storeOptions(options)) catch |err| {
@@ -186,7 +189,7 @@ pub const Storage = struct {
         return self;
     }
 
-    fn init(gpa: Allocator, dir: ?Io.Dir, path: []const u8, options: Options) Storage {
+    fn init(io: Io, gpa: Allocator, dir: ?Io.Dir, path: []const u8, options: Options) Storage {
         return .{
             .gpa = gpa,
             .store = undefined,
@@ -194,6 +197,7 @@ pub const Storage = struct {
             .path = path,
             .is_exclusive = options.is_exclusive,
             .next_transaction = 0,
+            .usage = .init(io),
         };
     }
 
@@ -235,6 +239,7 @@ pub const Storage = struct {
     fn destroy(self: *Storage, io: Io) void {
         const gpa = self.gpa;
         self.statistics.deinit(gpa);
+        self.usage.deinit(gpa);
         if (self.follower) |follower| follower.vtable.finish(follower.context);
         const lsn = self.store.close_lsn(io);
         if (self.follower) |follower| follower.vtable.close(follower.context, lsn);

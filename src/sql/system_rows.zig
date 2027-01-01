@@ -59,6 +59,7 @@ const system_types = @import("system_types.zig");
 const time_zone = @import("time_zone.zig");
 const time_zone_abbreviations = @import("time_zone_abbreviations.zig");
 const typing = @import("typing.zig");
+const usage_rows = @import("usage_rows.zig");
 const Value = @import("executor.zig").Value;
 
 /// The arena of the snapshot owns the result.
@@ -68,7 +69,7 @@ pub fn make(snapshot: *Snapshot, id: Id) EngineError![]const []const Value {
     return rows.list.items;
 }
 
-const Rows = struct {
+pub const Rows = struct {
     snapshot: *Snapshot,
     arena: Allocator,
     list: std.ArrayList([]const Value) = .empty,
@@ -110,7 +111,11 @@ const Rows = struct {
             .pg_sequence => try self.addSequences(),
             .pg_settings => try self.addSettings(),
             .pg_stat_activity => try self.addSessions(),
-            .pg_stat_all_tables => try self.addTableStatistics(),
+            .pg_stat_all_indexes => try usage_rows.addIndexes(self),
+            .pg_stat_all_tables => try usage_rows.addTables(self),
+            .pg_stat_archiver => try usage_rows.addArchive(self),
+            .pg_stat_bgwriter => try usage_rows.addWriter(self),
+            .pg_stat_database => try usage_rows.addDatabase(self),
             .pg_stats => try self.addColumnStatistics(),
             .pg_timezone_abbrevs, .pg_timezone_names => try self.addTimeZones(id),
             .pg_tablespace => {
@@ -175,7 +180,7 @@ const Rows = struct {
 
     /// Adds a row. `fields` has the columns that are not NULL, 0, false or empty. A field without a
     /// value is for another table that is made in the same place.
-    fn add(self: *Rows, comptime id: Id, fields: anytype) Allocator.Error!void {
+    pub fn add(self: *Rows, comptime id: Id, fields: anytype) Allocator.Error!void {
         const table = &system_tables.tables[@backingInt(id)];
         const Fields = @TypeOf(fields);
         comptime {
@@ -1752,27 +1757,6 @@ const Rows = struct {
     }
 
     // ── What ANALYZE has found out ──
-
-    /// Nothing here counts what is read and written.
-    fn addTableStatistics(self: *Rows) !void {
-        for (self.snapshot.relations.values()) |*relation| {
-            if (relation.kind != .table and relation.kind != .system) continue;
-            if (relation.kind == .system and relation.kind.system.isView()) continue;
-            const found = if (relation.kind == .system) null else found: {
-                break :found try self.snapshot.catalog.getTableStats(relation.kind.table.name);
-            };
-            const time = if (found) |facts| facts.last_analyze_time else null;
-            try self.add(.pg_stat_all_tables, .{
-                .relid = relation.number,
-                .schemaname = self.snapshot.schemas.get(relation.schema).?,
-                .relname = relation.own,
-                .n_live_tup = if (found) |facts| facts.row_count else null,
-                // A change takes the place of the old row.
-                .n_dead_tup = 0,
-                .last_analyze = if (time) |micros| Value{ .timestamptz = micros } else null,
-            });
-        }
-    }
 
     fn addColumnStatistics(self: *Rows) !void {
         const db = self.snapshot.db;

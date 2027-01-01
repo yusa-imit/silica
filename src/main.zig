@@ -199,6 +199,7 @@ pub const column_names = @import("sql/column_names.zig");
 pub const constraint_test = @import("sql/constraint_test.zig");
 pub const activity_test = @import("sql/activity_test.zig");
 pub const statistics_test = @import("sql/statistics_test.zig");
+pub const usage_test = @import("sql/usage_test.zig");
 pub const advisory_lock_test = @import("sql/advisory_lock_test.zig");
 pub const channel_test = @import("sql/channel_test.zig");
 pub const cursor_test = @import("sql/cursor_test.zig");
@@ -297,6 +298,7 @@ pub const disk_fault_test = @import("tx/disk_fault_test.zig");
 pub const power_cut_test = @import("tx/power_cut_test.zig");
 pub const activity = @import("tx/activity.zig");
 pub const statement_statistics = @import("tx/statement_statistics.zig");
+pub const usage = @import("tx/usage.zig");
 pub const advisory_lock = @import("tx/advisory_lock.zig");
 pub const notification = @import("tx/notification.zig");
 

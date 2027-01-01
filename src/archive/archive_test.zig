@@ -147,6 +147,42 @@ test "a database comes back as it was at each look" {
     try testing.expectEqualStrings(dumps[11], try bench.dumpOf("last.db", null));
 }
 
+test "the statistics say how far the archive is" {
+    var bench: Bench = undefined;
+    try bench.init();
+    defer bench.deinit();
+    const usage = &bench.db.storage.usage;
+    _ = try bench.look();
+    const first = usage.read(io).archive;
+    try testing.expectEqual(1, first.count);
+    try testing.expect(first.reached_at != null);
+
+    // There is nothing new, but the archive has looked.
+    _ = try bench.look();
+    const second = usage.read(io).archive;
+    try testing.expectEqual(1, second.count);
+    try testing.expectEqual(first.lsn, second.lsn);
+    try testing.expect(second.reached_at.? >= first.reached_at.?);
+
+    try bench.run("CREATE TABLE t (id INTEGER)");
+    const current = &bench.archive.?.current.?;
+    const file = current.file;
+    current.file = try bench.tmp.dir.openFile(io, "test.db", .{}); // It cannot be written.
+    const outcome = bench.archive.?.step();
+    current.file.close(io);
+    current.file = file;
+    if (outcome) |_| return error.TestUnexpectedResult else |_| {}
+    const failed = usage.read(io).archive;
+    try testing.expectEqual(1, failed.failure_count);
+    try testing.expect(failed.failed_at.? >= second.reached_at.?);
+    try testing.expect(failed.failed_lsn.? > second.lsn.?);
+
+    _ = try bench.look();
+    const last = usage.read(io).archive;
+    try testing.expectEqual(2, last.count);
+    try testing.expectEqual(failed.failed_lsn, last.lsn);
+}
+
 test "what a clean end or a crash leaves of an archive" {
     var bench: Bench = undefined;
     try bench.init();

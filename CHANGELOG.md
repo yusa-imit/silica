@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **What statements read and change is counted**: `pg_stat_user_tables` and `pg_stat_user_indexes` say how often a table
+  was read from end to end and which indexes nobody uses, and the new `pg_stat_database`, `pg_stat_bgwriter` and
+  `pg_stat_archiver` how many transactions there were, how often the cache had a page, and how far the archive is. The
+  columns were NULL. Tools that watch PostgreSQL find the other views that they ask for too. See
+  [What Is Used](docs/OPERATIONS_GUIDE.md#4-what-is-used).
 - **The types `MACADDR` and `MACADDR8`**, for the addresses of network cards, **and `MONEY`**, with the operators, the
   casts, the texts and the numbers of PostgreSQL. They were errors. See
   [Network Types](docs/SQL_REFERENCE.md#network-types) and [Money Type](docs/SQL_REFERENCE.md#money-type).
