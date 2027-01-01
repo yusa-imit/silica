@@ -12,6 +12,7 @@ const Entry = function_mod.Entry;
 const Error = function_mod.Error;
 const Function = function_mod.Function;
 const json_function = @import("json_function.zig");
+const range_function = @import("range_function.zig");
 const text_function = @import("text_function.zig");
 const Value = @import("executor.zig").Value;
 
@@ -20,7 +21,9 @@ const word = " variadic";
 const names = [_][]const u8{
     "concat",                 "concat_ws",          "format",                  "json_build_array",
     "json_build_object",      "json_extract_path",  "jsonb_build_array",       "jsonb_build_object",
-    "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text",
+    "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text", "int4multirange",
+    "int8multirange",         "nummultirange",      "tsmultirange",            "tstzmultirange",
+    "datemultirange",
 };
 
 pub const functions = blk: {
@@ -42,8 +45,13 @@ pub fn isOne(name: []const u8) bool {
     return std.mem.endsWith(u8, name, word);
 }
 
+/// The name in the statement.
+pub fn writtenName(name: []const u8) []const u8 {
+    return if (isOne(name)) name[0 .. name.len - word.len] else name;
+}
+
 fn find(comptime name: []const u8) Function {
-    for (text_function.functions ++ json_function.functions) |entry| {
+    for (text_function.functions ++ json_function.functions ++ range_function.functions) |entry| {
         if (std.mem.eql(u8, entry[0], name)) return entry[1];
     }
     @compileError("no function " ++ name);

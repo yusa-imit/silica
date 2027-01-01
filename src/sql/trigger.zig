@@ -806,7 +806,7 @@ const RowValues = struct {
         const index = indexOf(self.names, reference.column) orelse
             return EngineError.AnalysisError;
         const to = try self.arena.create(Expr);
-        to.* = try cast.columnToExpr(self.arena, values[index], self.types[index]);
+        to.* = try cast.variableToExpr(self.arena, values[index], self.types[index]);
         return to;
     }
 };

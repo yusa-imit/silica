@@ -1581,28 +1581,7 @@ pub fn formatUuid(gpa: Allocator, bytes: [16]u8) error{OutOfMemory}![]u8 {
     });
 }
 
-/// As `toExpr`, for a value of a column.
-pub fn columnToExpr(
-    arena: Allocator,
-    value: Value,
-    column: Target,
-) error{OutOfMemory}!ast.Expr {
-    const modifier = &column.modifier;
-    const has_own_type = modifier.enumeration != null or modifier.composite != null;
-    if (value == .null_value or !has_own_type) return toExpr(arena, value);
-    const fixed: text_style.Fixed = .begin();
-    defer fixed.end();
-    const text = try arena.create(ast.Expr);
-    text.* = .{ .string_literal = try format(arena, value) };
-    const target = column.toAst().?;
-    return .{ .cast = .{
-        .expr = text,
-        .target_type = target.data_type,
-        .modifier = target.modifier,
-    } };
-}
-
-/// An expression that has the value and the type of a variable, also for NULL.
+/// An expression that has the value and the type of a variable or a column, also for NULL.
 pub fn variableToExpr(
     arena: Allocator,
     value: Value,

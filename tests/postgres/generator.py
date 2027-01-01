@@ -27,6 +27,12 @@ TYPES = {
     "code": ("CHAR(4)", "CHAR(4)"),
     "tsvector": ("TSVECTOR", "TSVECTOR"),
     "tsquery": ("TSQUERY", "TSQUERY"),
+    "span": ("INT8RANGE", "INT8RANGE"),
+    "spans": ("INT8MULTIRANGE", "INT8MULTIRANGE"),
+    "amounts": ("NUMRANGE", "NUMRANGE"),
+    "days": ("DATERANGE", "DATERANGE"),
+    "bits": ("VARBIT", "VARBIT"),
+    "uuid": ("UUID", "UUID"),
 }
 # An enum. Its values have another order than their texts.
 MOODS = ["sad", "ok", "it''s", "B", "", "가나", "ab"]
@@ -44,6 +50,7 @@ COLUMN_TYPES = (
     + ["text"] * 3
     + ["numeric", "real", "boolean", "date", "timestamp", "timestamptz"]
     + ["time", "interval", "integer[]", "text[]", "jsonb", "mood", "mood", "mood[]", "code"]
+    + ["span", "spans", "amounts", "days", "bits", "uuid"]
 )
 # Types for full-text search. Their order in PostgreSQL says nothing, so nothing sorts by them.
 SEARCHED = ("tsvector", "tsquery")
@@ -167,6 +174,25 @@ VALUES = {
         "!cat <-> dog",
         "''a b'' | dog",
     ],
+    "span": ["empty", "[1,5)", "[1,5]", "(0,3)", "[3,)", "(,2]", "(,)", "[10,20)", "[-7,0]"],
+    "spans": ["{}", "{[1,3)}", "{[1,3),[5,7)}", "{(,0),[2,)}", "{[1,2),[2,4)}", "{(,)}"],
+    "amounts": ["empty", "[1.0,2.5)", "(0,1]", "[2.50,2.5]", "(,10)", "[3,)", "(1.5,1.5)"],
+    "days": [
+        "empty",
+        "[2024-01-01,2024-02-29)",
+        "[2023-12-31,2023-12-31]",
+        "(,2000-01-01)",
+        "[2024-01-01,infinity)",
+        "[-infinity,2024-01-01]",
+        "(1969-07-20,2024-01-02)",
+    ],
+    "bits": ["", "0", "1", "101", "1010", "00000000", "11111111", "1100101010101"],
+    "uuid": [
+        "00000000-0000-0000-0000-000000000000",
+        "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11",
+        "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A12",
+        "f47ac10b58cc4372a5670e02b2c3d479",
+    ],
 }
 # Texts for `to_tsquery` and the like, with words that have another stem.
 QUERY_TEXTS = [
@@ -215,8 +241,14 @@ PARTITIONED = {
     "mood": ["ok", "B", "가나", "ab"],
 }
 
+# A role that every database has, for the policies.
+READER = "pg_monitor"
+
 ACTIONS = ["CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"]
 COMPARISONS = ["=", "<>", "<", "<=", ">", ">="]
+
+# What `Generator.literal` gives, and no name of a column.
+LITERAL = re.compile(r"CAST\('|\('|'|\$\$|[A-Z0-9 ]+ '|\(?-?\d|true$|false$")
 
 
 class Node:
@@ -291,6 +323,13 @@ RULES = {
         ("regexp_count({0}, {1})", ["text", "pattern"]),
         ("mod({0}, {1})", ["integer", "nonzero"]),
         ("(({0})[{1}])", ["integer[]", "int4"]),
+        ("lower({0})", ["span"]),
+        ("upper({0})", ["span"]),
+        ("upper({0})", ["spans"]),
+        ("length({0})", ["bits"]),
+        ("bit_count({0})", ["bits"]),
+        ("get_bit({0}, 0)", ["bits"]),
+        ("position({0} IN {1})", ["bits", "bits"]),
     ],
     "numeric": [
         ("CAST({0} AS price)", ["numeric"]),
@@ -321,6 +360,8 @@ RULES = {
         ("extract(second FROM {0})", ["time"]),
         ("extract(week FROM {0})", ["date"]),
         ("extract(hour FROM {0})", ["interval"]),
+        ("lower({0})", ["amounts"]),
+        ("(upper({0}) - lower({0}))", ["amounts"]),
     ],
     "real": [
         ("({0} + {1})", ["real", "real"]),
@@ -466,6 +507,28 @@ RULES = {
         ("({0} = ANY ({1}))", ["label", "mood[]"]),
         ("({0} <> ALL ({1}))", ["mood", "labels"]),
         ("({0} > {1})", ["mood[]", "labels"]),
+        ("isempty({0})", ["span"]),
+        ("lower_inc({0})", ["amounts"]),
+        ("upper_inc({0})", ["amounts"]),
+        ("lower_inf({0})", ["days"]),
+        ("upper_inf({0})", ["spans"]),
+        ("({0} @> {1})", ["span", "integer"]),
+        ("({0} <@ {1})", ["integer", "spans"]),
+        ("({0} @> {1})", ["days", "date"]),
+        ("({0} <@ {1})", ["numeric", "amounts"]),
+        ("({0} @> {1})", ["span", "span"]),
+        ("({0} @> {1})", ["spans", "span"]),
+        ("({0} <@ {1})", ["span", "spans"]),
+        ("({0} && {1})", ["span", "span"]),
+        ("({0} && {1})", ["spans", "span"]),
+        ("({0} && {1})", ["amounts", "amounts"]),
+        ("({0} << {1})", ["span", "span"]),
+        ("({0} >> {1})", ["amounts", "amounts"]),
+        ("({0} &< {1})", ["span", "spans"]),
+        ("({0} &> {1})", ["days", "days"]),
+        ("({0} -|- {1})", ["span", "span"]),
+        ("({0} -|- {1})", ["spans", "spans"]),
+        ("({0} = {1})", ["uuid", "uuid"]),
     ],
     "date": [
         ("CAST({0} AS day)", ["date"]),
@@ -587,6 +650,55 @@ RULES = {
         ("jsonb_build_array({0}, {1})", ["numeric", "boolean"]),
         ("jsonb_strip_nulls({0})", ["jsonb"]),
     ],
+    "span": [
+        ("int8range({0}, {1})", ["integer", "integer"]),
+        ("int8range({0}, {1}, '(]')", ["small", "small"]),
+        ("int8range(least({0}, {1}), greatest({0}, {1}), '[]')", ["small", "small"]),
+        ("range_merge({0}, {1})", ["span", "span"]),
+        ("range_merge({0})", ["spans"]),
+        ("({0} + {1})", ["span", "span"]),
+        ("({0} * {1})", ["span", "span"]),
+        ("({0} - {1})", ["span", "span"]),
+    ],
+    "spans": [
+        ("multirange({0})", ["span"]),
+        ("int8multirange({0}, {1})", ["span", "span"]),
+        ("int8multirange(VARIADIC ARRAY[{0}, {1}])", ["span", "span"]),
+        ("CAST({0} AS INT8MULTIRANGE)", ["span"]),
+        ("({0} + {1})", ["spans", "spans"]),
+        ("({0} * {1})", ["spans", "spans"]),
+        ("({0} - {1})", ["spans", "spans"]),
+    ],
+    "amounts": [
+        ("numrange({0}, {1})", ["numeric", "numeric"]),
+        ("numrange(least({0}, {1}), greatest({0}, {1}), '[]')", ["numeric", "numeric"]),
+        ("({0} * {1})", ["amounts", "amounts"]),
+        ("range_merge({0}, {1})", ["amounts", "amounts"]),
+    ],
+    "days": [
+        ("daterange({0}, {1})", ["date", "date"]),
+        ("daterange({0}, NULL)", ["date"]),
+        ("daterange(NULL, {0}, '[]')", ["date"]),
+        ("({0} * {1})", ["days", "days"]),
+        ("range_merge({0}, {1})", ["days", "days"]),
+    ],
+    "bits": [
+        ("({0} || {1})", ["bits", "bits"]),
+        ("({0} & {1})", ["bits", "bits"]),
+        ("({0} # {0})", ["bits"]),
+        ("(~ {0})", ["bits"]),
+        ("({0} << {1})", ["bits", "position"]),
+        ("({0} >> {1})", ["bits", "int4"]),
+        ("substring({0} FROM {1} FOR {2})", ["bits", "int4", "count"]),
+        ("overlay({0} PLACING {1} FROM {2})", ["bits", "bits", "position"]),
+        ("set_bit({0}, 0, 1)", ["bits"]),
+        ("CAST({0} AS VARBIT(3))", ["bits"]),
+        ("CAST(CAST({0} AS BIT(8)) AS VARBIT)", ["int4"]),
+    ],
+    "uuid": [
+        ("CAST(md5({0}) AS UUID)", ["text"]),
+        ("CAST(upper(CAST({0} AS TEXT)) AS UUID)", ["uuid"]),
+    ],
     "tsvector": [
         ("to_tsvector('english', {0})", ["text"]),
         ("to_tsvector('simple', {0})", ["text"]),
@@ -667,6 +779,20 @@ AGGREGATES = {
         ("to_tsvector(string_agg({0}, ' ' ORDER BY {1}, {0}))", ["typed_text", "integer"])
     ],
     "tsquery": [("plainto_tsquery(min({0}))", ["typed_text"])],
+    "span": [
+        ("range_merge(range_agg({0}))", ["span"]),
+        ("range_intersect_agg({0})", ["span"]),
+        ("min({0})", ["span"]),
+    ],
+    "spans": [
+        ("range_agg({0})", ["span"]),
+        ("range_agg({0})", ["spans"]),
+        ("range_intersect_agg({0})", ["spans"]),
+    ],
+    "amounts": [("range_intersect_agg({0})", ["amounts"]), ("max({0})", ["amounts"])],
+    "days": [("range_merge(range_agg({0}))", ["days"]), ("max({0})", ["days"])],
+    "bits": [("(array_agg({0} ORDER BY {0}))[1]", ["bits"])],
+    "uuid": [("(array_agg({0} ORDER BY {0}))[1]", ["uuid"])],
 }
 
 
@@ -727,6 +853,9 @@ class Generator:
     def __init__(self, seed):
         self.random = random.Random(seed)
         self.tables = []
+        self.stored = []  # Materialized views.
+        self.prepared = []  # The name, the kind of the answer and the types of each.
+        self.has_policies = False
         self.names = 0
         self.has_log = False
 
@@ -1054,7 +1183,8 @@ class Generator:
         )
 
     def source(self, has_key=False):
-        table = self.random.choice([t for t in self.tables if t.has_key or not has_key])
+        tables = self.tables + self.stored
+        table = self.random.choice([t for t in tables if t.has_key or not has_key])
         self.names += 1
         alias = f"s{self.names}"
         return table, alias, table.scope(f"{alias}.")
@@ -1148,9 +1278,102 @@ class Generator:
         for table in self.tables:
             if self.random.random() < 0.25:
                 statements += self.triggers(table)
+        self.has_policies = self.random.random() < 0.15
+        if self.has_policies:
+            statements += self.policies()
         for _ in range(self.random.choice([0, 0, 1, 2])):
             statements.append(self.view())
+            if self.has_policies:
+                text = f"GRANT ALL ON {self.tables[-1].name} TO {READER}"
+                statements.append(Node("run", text))
+        if self.has_policies:
+            # Silica has the policies for the owner too.
+            statements.append(Node("run", f"SET ROLE {READER}"))
+        elif self.random.random() < 0.25:
+            statements += self.stored_view()
         return statements
+
+    def policies(self):
+        """What lets another role see and change some of the rows."""
+        statements = [Node("run", f"GRANT ALL ON SCHEMA public TO {READER}")]
+        if self.has_log:
+            statements.append(Node("run", f"GRANT ALL ON log TO {READER}"))
+        for table in self.tables:
+            statements.append(Node("run", f"GRANT ALL ON {table.name} TO {READER}"))
+            if self.random.random() < 0.25:
+                continue
+            statements.append(Node("run", f"ALTER TABLE {table.name} ENABLE ROW LEVEL SECURITY"))
+            for i in range(self.random.choice([1, 2, 2, 3])):
+                statements.append(self.policy(table, is_first=i == 0))
+        return statements
+
+    def policy(self, table, is_first):
+        self.names += 1
+        command = self.random.choice(["", "", "SELECT", "INSERT", "UPDATE", "DELETE"])
+        text = f"CREATE POLICY p{self.names} ON {table.name}"
+        if is_first and self.random.random() < 0.9:
+            command = ""  # Without one that gives rows nobody sees any.
+        else:
+            text += self.random.choice(["", "", "", " AS RESTRICTIVE"])
+            text += f" FOR {command}" if command else ""
+            # The role belongs to the second one of these and not to the last one.
+            others = [f" TO {READER}", " TO pg_read_all_settings", " TO pg_read_all_data"]
+            text += self.random.choice(["", ""] + others)
+        children = []
+        for word in ("USING", "WITH CHECK"):
+            is_taken = command != "INSERT" if word == "USING" else command not in ("SELECT", "DELETE")
+            if not is_taken or word == "WITH CHECK" and self.random.random() < 0.5:
+                continue
+            condition = self.policy_condition(table)
+            # Most of the rows are seen.
+            own = self.random.choice(["({%d}) IS NOT FALSE", "({%d}) OR id %% 3 <> 0", "{%d}"])
+            text += f" {word} ({own % len(children)})"
+            children.append(condition)
+        return Node("run", text, children)
+
+    def policy_condition(self, table):
+        scope = table.scope()
+        if self.random.random() < 0.6:
+            return self.simple_condition(scope)
+        # A policy that reads its own table has no end.
+        tables = self.tables
+        self.tables = [other for other in tables if other is not table and table.name == "t"]
+        condition = self.expression("boolean", 1, scope)
+        self.tables = tables
+        return condition
+
+    def stored_view(self):
+        """A materialized view, whose rows stay as they are until a REFRESH."""
+        table = self.random.choice(self.tables)
+        self.names += 1
+        name = f"m{self.names}"
+        kinds = [self.random.choice(COLUMN_TYPES) for _ in range(self.random.randint(1, 3))]
+        scope = table.scope()
+        values = [self.typed_expression(kind, 2, scope) for kind in kinds]
+        columns = [f"{{{i}}} AS c{i}" for i in range(len(kinds))]
+        view = Table(name, [("id", "integer")] + [(f"c{i}", kind) for i, kind in enumerate(kinds)])
+        view.has_key = table.has_key
+        text = f"SELECT CAST(id AS BIGINT) AS id, {', '.join(columns)} FROM {table.name}"
+        if self.random.random() < 0.5:
+            text += f" WHERE {{{len(values)}}}"
+            values.append(self.simple_condition(scope))
+        text = f"CREATE MATERIALIZED VIEW {name} AS {text}"
+        is_filled = self.random.random() < 0.9
+        text += "" if is_filled else " WITH NO DATA"
+        statements = [Node("run", text, values)]
+        if view.has_key and self.random.random() < 0.6:
+            statements.append(Node("run", f"CREATE UNIQUE INDEX {name}_id ON {name} (id)"))
+        statements += self.index(view)
+        self.stored.append(view)
+        return statements
+
+    def refresh(self):
+        name = self.random.choice(self.stored).name
+        word = self.random.choice(["", "", "CONCURRENTLY "])
+        return [
+            Node("run", f"REFRESH MATERIALIZED VIEW {word}{name}"),
+            Node("select", f"SELECT * FROM {name}"),
+        ]
 
     def triggers(self, table):
         """Triggers that change the new rows of a table, leave some out, or write into `log`."""
@@ -1293,7 +1516,8 @@ class Generator:
             {column: domain for column, domain in table.domains.items() if column in kept},
             table.base,
         )
-        text = f"CREATE VIEW {name} AS SELECT {', '.join(name for name, _ in columns)}"
+        options = " WITH (security_invoker = true)" if self.has_policies else ""
+        text = f"CREATE VIEW {name}{options} AS SELECT {', '.join(name for name, _ in columns)}"
         text += f" FROM {table.name}"
         conditions = []
         if self.random.random() < 0.7:
@@ -2129,6 +2353,42 @@ class Generator:
             texts += some
         return [Node("select" if text.startswith("SELECT") else "run", text) for text in texts]
 
+    def prepare(self):
+        """A statement with parameters in the place of some values."""
+        node = self.query() if self.random.random() < 0.7 else self.change()
+        places = {}
+
+        def replaced(part):
+            if part.children:
+                children = [replaced(child) for child in part.children]
+                return Node(part.type, part.text, children, part.pg, part.is_value)
+            if part.type not in TYPES or not LITERAL.match(part.text):
+                return part
+            # A value that GROUP BY repeats has to stay the same.
+            if part.text not in places and self.random.random() < 0.5:
+                places[part.text] = (f"${len(places) + 1}", part)
+            return Node(part.type, places[part.text][0]) if part.text in places else part
+
+        node = replaced(node)
+        self.names += 1
+        name = f"q{self.names}"
+        kinds = [part.type for _, part in places.values()]
+        texts = []
+        for side in (0, 1):
+            types = ", ".join(TYPES[kind][side] for kind in kinds)
+            texts.append(f"PREPARE {name}" + (f" ({types})" if kinds else "") + " AS {0}")
+        self.prepared.append((name, node.type, kinds))
+        statement = Node("run", texts[0], [node], texts[1])
+        first = self.execute(self.prepared[-1], [part for _, part in places.values()])
+        return [statement, first, self.execute(self.prepared[-1])]
+
+    def execute(self, prepared, values=None):
+        name, answer, kinds = prepared
+        if values is None:
+            values = [self.expression(kind, self.random.choice([0, 0, 1]), []) for kind in kinds]
+        places = ", ".join(f"{{{i}}}" for i in range(len(values)))
+        return Node(answer, f"EXECUTE {name}" + (f"({places})" if values else ""), values)
+
     def session(self, count):
         statements = self.create_tables()
         for _ in range(count):
@@ -2152,7 +2412,9 @@ class Generator:
                 statements.append(self.new_values())
             elif chance < 0.04:
                 statements += self.numbers()
-            elif chance < 0.06:
+            elif chance < 0.055 and self.stored:
+                statements += self.refresh()
+            elif chance < 0.06 and not self.has_policies:
                 options = self.random.choice(["ANALYZE, COSTS off", "COSTS off", "VERBOSE"])
                 statements.append(Node("run", f"EXPLAIN ({options}) {{0}}", [self.query()]))
             elif chance < 0.2:
@@ -2161,6 +2423,10 @@ class Generator:
                 if self.has_log and self.random.random() < 0.4:
                     name = "log"
                 statements.append(Node("select", f"SELECT * FROM {name}"))
+                if self.prepared and self.random.random() < 0.3:
+                    statements.append(self.execute(self.random.choice(self.prepared)))
+            elif chance < 0.24:
+                statements += self.prepare()
             else:
                 statements.append(self.query())
         return self.with_zones(statements)

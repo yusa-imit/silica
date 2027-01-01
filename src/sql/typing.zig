@@ -4603,27 +4603,34 @@ const Typing = struct {
         return own.result;
     }
 
-    /// The type of `int4range(1, 5)` or `int4multirange(a, b)`.
+    /// The type of `int4range(1, 5)`, `int4multirange(a, b)` or `int4multirange(VARIADIC array)`.
     fn newRange(
         self: *Typing,
-        name: []const u8,
+        called: []const u8,
         args: []const *const Expr,
         scope: *const Scope,
     ) Error!Target {
+        const name = spread_function.writtenName(called);
+        // SAFETY: `functionType` has found it.
         const kind, const what = range_mod.Kind.find(name).?;
         const types = try self.typesOf(args, scope);
         const is_range = what == .range;
+        const is_spread = name.len < called.len;
         for (args, types, 0..) |arg, own, i| {
             const is_flags = is_range and i == 2;
             const wanted = if (is_flags)
                 plain(.text)
-            else if (is_range) kind.element() else kind.range();
+            else if (is_range)
+                kind.element()
+            else if (is_spread) Target.arrayOf(kind.range()) else kind.range();
             const is_taken = if (is_flags)
                 own.column_type == .text or !isTyped(own)
             else if (is_range)
                 range_function.takesEnd(kind, own)
+            else if (isTyped(own))
+                overload.isSame(own, wanted)
             else
-                !isTyped(own) or (own.column_type == .range and own.rangeKind() == kind);
+                !is_spread or rewrite.bare(arg).* != .string_literal;
             if (!is_taken) {
                 return call_failure.tellTypes(@as(Error, error.InvalidValue), name, types);
             }
@@ -5171,7 +5178,9 @@ const Typing = struct {
             };
             return self.catalogType(function, args, scope);
         }
-        if (range_mod.Kind.find(lower) != null) return self.newRange(lower, args, scope);
+        if (range_mod.Kind.find(spread_function.writtenName(lower)) != null) {
+            return self.newRange(lower, args, scope);
+        }
         const own_name = std.mem.sliceTo(lower, ' '); // Behind it stands a rule for the function.
         const result = function_results.get(lower) orelse function_results.get(own_name) orelse {
             return self.ownFunctionType(call, &.of(call), scope);
