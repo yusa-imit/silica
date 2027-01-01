@@ -439,6 +439,7 @@ pub const Reference = struct {
         const root = index.root_page_id;
         const found = table_index.findRow(db.allocator, db.pages, root, key) catch |err|
             return Database.rowWriteError(err);
+        db.usage.noteSearch(root, @intFromBool(found != null), @intFromBool(found != null));
         db.allocator.free(found orelse return false);
         return true;
     }
@@ -574,6 +575,7 @@ pub const Reference = struct {
         const root = found.index.root_page_id;
         const row_keys = table_index.findRows(gpa, db.pages, root, child_key, count_max) catch |err|
             return Database.rowWriteError(err);
+        db.usage.noteSearch(root, row_keys.len, row_keys.len);
         for (row_keys) |row_key| {
             const row = try scan.find(row_key) orelse continue;
             try rows.append(gpa, try row.dupe(gpa));

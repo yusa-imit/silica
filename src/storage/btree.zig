@@ -369,6 +369,28 @@ pub const BTree = struct {
         return (try self.guess(.middle)).entry_count;
     }
 
+    /// How many entries the tree has: exactly up to 4 MB, and about with one leaf of several that
+    /// stand side by side. Of a tree with very many, even the list of the leaves takes long.
+    pub fn countEntries(self: *BTree, gpa: std.mem.Allocator) !f64 {
+        const place = try self.guess(.middle);
+        if (place.page_count > 1_000_000) return place.entry_count;
+        const leaves = try self.listLeaves(gpa);
+        defer gpa.free(leaves);
+        const step = @max(leaves.len / 1000, 1);
+        var seen: u64 = 0;
+        var count: u64 = 0;
+        var i: usize = 0;
+        while (i < leaves.len) : (i += step) {
+            const page = try self.pages.view(leaves[i]);
+            defer self.pages.release(page);
+            count += (try page.header()).cell_count;
+            seen += 1;
+        }
+        if (step == 1) return @floatFromInt(count);
+        const counted: f64 = @floatFromInt(count);
+        return counted * @as(f64, @floatFromInt(leaves.len)) / @as(f64, @floatFromInt(seen));
+    }
+
     /// About how many pages the entries of the tree have, with those for the rest of long values.
     pub fn guessPageCount(self: *BTree) !f64 {
         const place = try self.guess(.middle);

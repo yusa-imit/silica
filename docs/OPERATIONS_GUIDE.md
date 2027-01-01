@@ -228,9 +228,10 @@ What to know:
 - The archive has pages of 4 KB, and each one that has changed since the last look is written once. An archive
   can be larger than the database where many rows in many places change all the time. The server also makes a
   new copy when the changes are larger than the last one.
-- Clients wait for nothing. If the archive cannot be written, because its disk is full or gone, the server
-  says so in its log and goes on. It tries again, and what it still has to write stays in `shop.db-wal`. When
-  that is more than 1 GB, the server gives up and begins with a new copy later: the time between is missing.
+- Clients wait for nothing. If the archive cannot be written, because its disk is full or gone, the server says so
+  in its log and in [`pg_stat_archiver`](#5-what-to-watch), and goes on. It tries again, and what it still has to
+  write stays in `shop.db-wal`. When that is more than 1 GB, the server gives up and begins with a new copy later: the
+  time between is missing.
 - After a crash of the server or a power cut, the last changes before it can be missing in the archive, up to
   one interval, though not in the database. Then too there is a new copy.
 - With the unit of systemd above, name the directory in `ReadWritePaths` too.
@@ -370,9 +371,55 @@ WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
 ORDER BY pg_total_relation_size(table_name::regclass) DESC;
 ```
 
-### 4. What to Watch
+### 4. What Is Used
 
-There is no exporter for Prometheus. A program that asks for these every minute finds most trouble early:
+The server counts what statements read and change. The views have the names and the columns of PostgreSQL 16, so
+that its tools find them:
+
+```sql
+-- Indexes that no statement has used. Each costs time with every INSERT
+SELECT relname, indexrelname, pg_size_pretty(pg_relation_size(indexrelid)) AS size
+FROM pg_stat_user_indexes
+JOIN pg_index USING (indexrelid)
+WHERE idx_scan = 0 AND NOT indisunique
+ORDER BY pg_relation_size(indexrelid) DESC;
+
+-- Tables that are read from end to end, where an index could help
+SELECT relname, seq_scan, seq_tup_read / seq_scan AS rows_each_time, idx_scan
+FROM pg_stat_user_tables
+WHERE seq_scan > 0
+ORDER BY seq_tup_read DESC
+LIMIT 10;
+
+-- How often a page was in the cache already
+SELECT round(100.0 * blks_hit / NULLIF(blks_hit + blks_read, 0), 1) AS percent
+FROM pg_stat_database;
+```
+
+| View | Columns |
+|---|---|
+| `pg_stat_user_tables` | Reads of the whole table (`seq_scan`, `seq_tup_read`) and through its indexes (`idx_scan`, `idx_tup_fetch`), changed rows (`n_tup_ins`, `n_tup_upd`, `n_tup_del`), and how many there are (`n_live_tup`) |
+| `pg_stat_user_indexes` | How often an index was used (`idx_scan`), the entries found (`idx_tup_read`) and the rows read for them (`idx_tup_fetch`) |
+| `pg_stat_database` | Transactions (`xact_commit`, `xact_rollback`), rows, pages (`blks_hit` from the cache, `blks_read` from the file), and how long sessions were there and had something to do |
+| `pg_stat_bgwriter` | How often the log was written back into the file (`checkpoints_req`), and how many pages (`buffers_checkpoint`) |
+| `pg_stat_archiver` | How far [the archive](#an-archive-back-to-any-moment) is |
+
+What to know:
+
+- The numbers begin at 0 when the server starts, so judge an index after some days, and after the last of the month if
+  a report runs then. `stats_reset` in `pg_stat_database` says since when they count, and `SELECT pg_stat_reset()`
+  begins them again.
+- A transaction adds its numbers when it ends, also if it is taken back.
+- Each of [three servers](THREE_SERVERS.md) counts what it does itself. An index that only the queries on another
+  server use has 0 on this one.
+- The indexes of a PRIMARY KEY and of UNIQUE are needed even if `idx_scan` is 0. Finding a row that has the same key
+  does not count.
+- `pg_statio_user_tables` and its like have NULL for what nobody counts, and the views of what does not exist here,
+  such as `pg_stat_progress_vacuum`, have no rows.
+
+### 5. What to Watch
+
+There is no exporter of its own for Prometheus. A program that asks for these every minute finds most trouble early:
 
 | What | How | What it tells |
 |---|---|---|
@@ -380,6 +427,7 @@ There is no exporter for Prometheus. A program that asks for these every minute 
 | Sessions | `SELECT count(*) FROM pg_stat_activity` | Close to `--max-connections`: a program does not give its connections back |
 | The oldest open transaction | `SELECT max(now() - xact_start) FROM pg_stat_activity` | While it has changed something, nobody else can |
 | Space on the disk | `df`, `SELECT pg_database_size(current_database())` | A commit without space fails, and changes nothing |
+| The archive | `SELECT now() - last_archived_time, failed_count FROM pg_stat_archiver` | The time is how much would be lost with the disk. It is about a second as long as [the archive](#an-archive-back-to-any-moment) can be written |
 | The last good backup | The age of its file | |
 
 Nothing writes slow statements into a log. `pg_stat_activity` has those that run, and the extension
@@ -408,7 +456,7 @@ Many `Rows Removed by Filter` are rows that were read for nothing: an index on t
   DELETE in the other table reads the whole table.
 - An index over several columns, as `orders (user_id, order_date)`, serves a condition on the first one, or on both.
 - `ORDER BY` with `LIMIT` is fast with an index in that order.
-- An index makes each INSERT slower. Drop those that no query needs.
+- An index makes each INSERT slower. Drop those that [no query needs](#4-what-is-used).
 
 ### Many Small Writes
 
@@ -488,13 +536,11 @@ SELECT attname, null_frac, n_distinct, most_common_vals, most_common_freqs
 FROM pg_stats
 WHERE tablename = 'orders';
 
--- How many rows each table had, and when that was
-SELECT relname, n_live_tup, last_analyze FROM pg_stat_user_tables ORDER BY n_live_tup DESC NULLS LAST;
+-- How many rows each table has, and how many of them have changed since
+SELECT relname, n_live_tup, n_mod_since_analyze, last_analyze FROM pg_stat_user_tables ORDER BY 2 DESC;
 ```
 
-These are the numbers that PostgreSQL has, except that `most_common_elems` and the columns beside it are NULL. So are
-the columns of `pg_stat_user_tables` and `pg_stat_user_indexes` that count what is read and written, because
-nothing counts that. A query for indexes with `idx_scan = 0` gives no rows, whether they are used or not.
+These are the numbers that PostgreSQL has, except that `most_common_elems` and the columns beside it are NULL.
 
 A query finds out by itself how many rows an index has for a condition, so ANALYZE is not needed for that. It helps a
 query with three tables or more, whose [order](SQL_REFERENCE.md#the-order-of-joins) depends on how many rows are left of

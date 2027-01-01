@@ -222,6 +222,7 @@ const view_plan = @import("view_plan.zig");
 const set_function = @import("set_function.zig");
 const UnfoldOp = set_function.UnfoldOp;
 const upgrade = @import("upgrade.zig");
+const usage_mod = @import("../tx/usage.zig");
 const CommonScanOp = with_query.CommonScanOp;
 const CommonTable = with_query.CommonTable;
 const EmptyOp = executor_mod.EmptyOp;
@@ -639,6 +640,7 @@ pub const Savepoint = struct {
     /// Its place among the cursors.
     cursors: u64,
     deferred: Deferred.Mark,
+    usage: usize,
 };
 
 /// The transaction of a session, from BEGIN on or for one statement that changes something.
@@ -668,6 +670,8 @@ pub const TransactionContext = struct {
     is_failed: bool = false,
     /// It is one statement outside of any BEGIN.
     is_implicit: bool = false,
+    /// What it has changed is there for everybody, and only the end is left.
+    is_committed: bool = false,
     /// Whoever has begun it lets COMMIT in a procedure end it, and goes on with the next one.
     is_open_ended: bool = false,
 
@@ -1541,6 +1545,8 @@ pub const Database = struct {
     explanation: ?*Explanation = null,
     /// The advisory locks that the session has.
     advisory_locks: *AdvisorySession,
+    /// Counts what the session reads and changes.
+    usage: *usage_mod.Session,
     /// LISTEN and NOTIFY.
     listener: *Listener,
     cursors: cursor_mod.Store = .{},
@@ -1734,6 +1740,9 @@ pub const Database = struct {
         const session = advisory_locks.number;
         const listener: *Listener = try .create(channels, allocator, storage.gpa, session);
         errdefer listener.leave(io);
+        const usage = try allocator.create(usage_mod.Session);
+        errdefer allocator.destroy(usage);
+        usage.* = .init(io, storage.gpa, &storage.usage);
         var db: Database = .{
             .io = io,
             .allocator = allocator,
@@ -1747,11 +1756,13 @@ pub const Database = struct {
             .path_arena = .init(allocator),
             .access = .init(allocator),
             .advisory_locks = advisory_locks,
+            .usage = usage,
             .listener = listener,
             .config = config,
         };
         db.catalog.temporary.name = temporary_name;
         db.catalog.columnsOfView = &columnsOfOwnView;
+        db.catalog.usage = usage;
         db.applySettings();
         return db;
     }
@@ -1794,6 +1805,9 @@ pub const Database = struct {
         self.notices.deinit();
         self.domain_checks.deinit();
         self.listener.leave(self.io);
+        self.storage.usage.noteSession(self.io, &self.advisory_locks.activity.read(self.io));
+        self.usage.deinit();
+        self.allocator.destroy(self.usage);
         self.advisory_locks.leave(self.io);
         self.sequences.deinit(self.allocator);
         self.named.deinit(self.allocator);
@@ -2595,6 +2609,7 @@ pub const Database = struct {
             log.warn("commit failed: {t}", .{err});
             return storageError(err);
         };
+        txn.is_committed = true;
         self.config.commit();
         self.listener.commit(self.io);
         self.cursors.endTransaction(true);
@@ -2701,6 +2716,7 @@ pub const Database = struct {
     /// Forget the current transaction. What it has not committed is taken back.
     pub fn finishTransaction(self: *Database) void {
         const txn = &(self.current_txn orelse return);
+        self.usage.end(txn.is_committed);
         self.cursors.endTransaction(false);
         if (self.pages.is_writing) self.pages.rollback();
         self.config.rollback(); // A transaction that was committed has no changes left.
@@ -2743,6 +2759,7 @@ pub const Database = struct {
             .notifications = self.listener.mark(),
             .cursors = self.cursors.mark(),
             .deferred = txn.deferred.mark(),
+            .usage = self.usage.mark(),
         });
     }
 
@@ -2770,6 +2787,7 @@ pub const Database = struct {
         self.advisory_locks.giveBackTo(self.io, txn.savepoints.items[place].advisory_locks);
         self.listener.rollbackTo(txn.savepoints.items[place].notifications);
         txn.deferred.rollbackTo(txn.savepoints.items[place].deferred);
+        self.usage.rollbackTo(txn.savepoints.items[place].usage);
         txn.forgetSavepoints(place + 1);
     }
 
@@ -3230,6 +3248,7 @@ pub const Database = struct {
         if (self.statement == null) {
             self.statement_began_at = Io.Clock.awake.now(self.io);
             self.detail = .{};
+            self.usage.begin();
             self.index_rules.forget();
             self.partition_routes.forget();
             self.functions.forget(self.allocator);
@@ -3287,6 +3306,7 @@ pub const Database = struct {
     /// A statement outside of a transaction is one of its own for the settings and the locks.
     fn endStatement(self: *Database, has_failed: bool) void {
         if (self.current_txn != null) return;
+        if (!self.usage.has_ended) self.usage.end(!has_failed);
         self.config.endStatement(has_failed);
         if (has_failed) self.listener.rollback(self.io) else self.listener.commit(self.io);
         self.cursors.endTransaction(!has_failed);
@@ -4776,6 +4796,7 @@ pub const Database = struct {
         }
         // Set MVCC context for visibility filtering (RC snapshot stored in ops for cleanup)
         scan_op.reader = self.rowReader();
+        scan_op.usage = self.usage;
         scan_op.initCursor(); // Must be called after heap placement
 
         std.debug.assert(ops.scan == null);
@@ -5274,6 +5295,7 @@ pub const Database = struct {
         rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
         rows.entry_count = &self.index_entry_count;
+        rows.usage = self.usage;
         errdefer rows.arena.deinit();
         const arena = rows.arena.allocator();
         const index = search.index;
@@ -5369,6 +5391,7 @@ pub const Database = struct {
         const found = gin_index_mod.findRows(gpa, self.pages, search) catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.StorageError;
         errdefer gpa.free(found);
+        self.usage.noteSearch(search.firstIndex(), found.len, 0);
         // Three letters can be in half of the texts. Then it is faster to read all rows.
         const found_count: f64 = @floatFromInt(found.len);
         if (found.len > 100 and found_count * index_cost > try self.guessRowCount(table)) {
@@ -5444,6 +5467,7 @@ pub const Database = struct {
         rows.col_defaults = defaults;
         rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
+        rows.usage = self.usage;
         ops.gin_index_scan = rows;
         return rows.iterator();
     }
@@ -5484,7 +5508,8 @@ pub const Database = struct {
         for (leaves) |leaf| {
             const key = try table_index.keyOf(gpa, self.pages, &.{leaf.value}, leaf.column_count);
             errdefer gpa.free(key);
-            const one: BitmapIndexScanOp = .init(gpa, self.pages, leaf.root_page_id, key);
+            var one: BitmapIndexScanOp = .init(gpa, self.pages, leaf.root_page_id, key);
+            one.usage = self.usage;
             _ = try keep(gpa, &ops.bitmap_index_scans, one);
         }
         const inputs = try gpa.alloc(executor_mod.BitmapPlan, leaves.len);
@@ -5515,6 +5540,7 @@ pub const Database = struct {
         rows.col_defaults = defaults;
         rows.hidden_table = hidden_table;
         rows.reader = self.rowReader();
+        rows.usage = self.usage;
         return (try keep(gpa, &ops.bitmap_heap_scans, rows)).iterator();
     }
 
@@ -7480,6 +7506,7 @@ pub const Database = struct {
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.insert(row_key, row_data);
         try self.insertIndexEntries(table_info, vals, row_key, header);
+        self.usage.noteChange(table_info.data_root_page_id, .inserted);
     }
 
     /// Remove a row and its index entries.
@@ -7493,6 +7520,7 @@ pub const Database = struct {
 
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.delete(row_key);
+        self.usage.noteChange(table_info.data_root_page_id, .deleted);
     }
 
     fn truncateTables(
@@ -7566,6 +7594,7 @@ pub const Database = struct {
         var tree = BTree.init(self.pages, table_info.data_root_page_id);
         try tree.delete(update.key);
         try tree.insert(update.key, update.new_data);
+        self.usage.noteChange(table_info.data_root_page_id, .updated);
     }
 
     /// Second half of an update: add the index entries of the new version of a row.
@@ -7888,6 +7917,9 @@ pub const Database = struct {
         }
 
         pub fn deinit(self: *RowScan) void {
+            if (self.is_started) {
+                self.db.usage.noteScan(self.table.data_root_page_id, self.seen_count);
+            }
             if (self.row_keys) |row_keys| {
                 for (row_keys) |row_key| self.db.allocator.free(row_key);
                 self.db.allocator.free(row_keys);
@@ -7915,7 +7947,9 @@ pub const Database = struct {
                     gpa.free(entry.value);
                 }
                 try interrupt.goOn();
-                if (try self.take(entry.key, entry.value)) |stored| return stored;
+                const stored = try self.take(entry.key, entry.value) orelse continue;
+                self.seen_count += 1;
+                return stored;
             }
             return null;
         }
@@ -7990,12 +8024,12 @@ pub const Database = struct {
         };
         const count = search.listed_count;
         Hint.noteSearch(wanted.hint, table, wanted.name, search.index, count, search.row_count);
-        return table_index.readRowKeys(
-            self.allocator,
-            self.pages,
-            search.index.root_page_id,
-            search.spans,
-        ) catch |err| return rowWriteError(err);
+        const root = search.index.root_page_id;
+        const gpa = self.allocator;
+        const found = table_index.readRowKeys(gpa, self.pages, root, search.spans) catch |err|
+            return rowWriteError(err);
+        self.usage.noteSearch(root, found.len, found.len);
+        return found;
     }
 
     /// How to find the rows that a condition of a statement can be true for.

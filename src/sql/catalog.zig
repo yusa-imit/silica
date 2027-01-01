@@ -37,6 +37,7 @@ const stored_trigger = @import("stored_trigger.zig");
 const transition_mod = @import("transition.zig");
 const Transition = transition_mod.Transition;
 const StoredTrigger = stored_trigger.StoredTrigger;
+const usage_mod = @import("../tx/usage.zig");
 const Value = @import("executor.zig").Value;
 const Target = @import("cast.zig").Target;
 
@@ -995,6 +996,8 @@ pub const Catalog = struct {
     effects: Effects = .{},
     /// Gets what is read here, if somebody wants to know.
     footprint: ?*Footprint = null,
+    /// Hears which trees are freed. Set by `Database`.
+    usage: ?*usage_mod.Session = null,
     /// The enumerations that somebody has asked for, by their names. Those that have changed since
     /// stay in the arena, for the statements that know them.
     enumerations: std.StringHashMapUnmanaged(KnownType) = .empty,
@@ -1202,6 +1205,8 @@ pub const Catalog = struct {
         else
             false;
         if (!has_rows and old.data_root_page_id != 0) {
+            const next = if (new) |table| table.data_root_page_id else 0;
+            self.noteEnd(old.data_root_page_id, next);
             var tree: BTree = .init(self.pages, old.data_root_page_id);
             try self.freePages(old.name, tree.listPages(self.allocator));
         }
@@ -1211,12 +1216,21 @@ pub const Catalog = struct {
                 if (other.root_page_id == index.root_page_id) break true;
             } else false;
             if (is_used) continue;
+            self.noteEnd(index.root_page_id, for (if (new) |table| table.indexes else &.{}) |next| {
+                if (std.mem.eql(u8, next.index_name, index.index_name)) break next.root_page_id;
+            } else 0);
             var tree: BTree = .init(self.pages, index.root_page_id);
             try self.freePages(old.name, if (index.entries() != .lists)
                 tree.listPages(self.allocator)
             else
                 gin_index.GIN.listPages(self.pages, self.allocator, index.root_page_id));
         }
+    }
+
+    /// See `usage.Session.noteEnd`.
+    fn noteEnd(self: *Catalog, root_page_id: u32, next: u32) void {
+        const usage = self.usage orelse return;
+        usage.noteEnd(root_page_id, if (next == 0) null else next);
     }
 
     fn freePages(self: *Catalog, table_name: []const u8, listed: anyerror![]const u32) !void {

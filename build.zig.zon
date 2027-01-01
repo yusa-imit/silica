@@ -13,8 +13,8 @@
             // sync for all commits that wait for it, into blocks that were written before, writing back
             // while others commit, a check of page 1 that takes 35 ns, what has changed between two
             // commits, and a new store that is there as a whole or not at all
-            .url = "https://github.com/yusa-imit/strata/archive/acc2433a61d81df5432a9e82441730242b100d18.tar.gz",
-            .hash = "strata-0.7.0-eginAS5BIwAnEj3izuDZtPPynIQN2cSSJPRCJrZJhOQo",
+            .url = "https://github.com/yusa-imit/strata/archive/fc99196f20e6290b3c329d1aa7af0d157ae73b2a.tar.gz",
+            .hash = "strata-0.7.0-eginAYZNIwA_lUZqTFhKrlWF7gtKi1E3jG0TwNuNO-FS",
         },
         .synod = .{
             // v0.6.0, a new server that is a voter only when the group can go on with it, one sync for

@@ -21,6 +21,35 @@ pub const View = struct {
         return .{ name, .{ .name = name, .columns = namesIn(columns), .query = query } };
     }
 
+    /// The view `family_part`, as `pg_stat_user_tables`: what `family_all_...` has of the
+    /// user's schemas, or of those of the system.
+    fn part(
+        comptime family: []const u8,
+        comptime name: []const u8,
+        comptime columns: []const u8,
+    ) Entry {
+        const whose, const kind = comptime std.mem.cutScalar(u8, name, '_').?;
+        const where = if (std.mem.eql(u8, whose, "user")) users else systems;
+        const query = "SELECT * FROM " ++ family ++ "_all_" ++ kind ++ "\n" ++ where;
+        return of(family ++ "_" ++ name, columns, query);
+    }
+
+    /// A view of what no database here has. `columns` has the type of each too.
+    fn empty(comptime name: []const u8, comptime columns: []const u8) Entry {
+        @setEvalBranchQuota(100_000);
+        var names: []const []const u8 = &.{};
+        var query: []const u8 = "SELECT ";
+        var definitions = std.mem.tokenizeAny(u8, columns, ",\n");
+        while (definitions.next()) |definition| {
+            const column, const target =
+                std.mem.cutScalar(u8, std.mem.trim(u8, definition, " "), ' ').?;
+            if (names.len > 0) query = query ++ ", ";
+            query = query ++ "NULL::" ++ target;
+            names = names ++ .{column};
+        }
+        return .{ name, .{ .name = name, .columns = names, .query = query ++ " WHERE false" } };
+    }
+
     /// A view of `information_schema`. A line of `columns` is `name, name: value`, and goes on
     /// in the next one if that begins with spaces.
     pub fn standard(
@@ -75,32 +104,17 @@ const table_statistics =
     \\autoanalyze_count
 ;
 
-const user_tables =
-    \\SELECT * FROM pg_stat_all_tables
+const users =
     \\WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname !~ '^pg_toast'
 ;
 
-const system_tables =
-    \\SELECT * FROM pg_stat_all_tables
+const systems =
     \\WHERE schemaname IN ('pg_catalog', 'information_schema') OR schemaname ~ '^pg_toast'
 ;
 
 const index_statistics =
     \\relid, indexrelid, schemaname, relname, indexrelname, idx_scan, last_idx_scan,
     \\idx_tup_read, idx_tup_fetch
-;
-
-// Nothing here counts what is read.
-const all_indexes =
-    \\SELECT c.oid, i.oid, n.nspname, c.relname, i.relname, NULL::bigint,
-    \\  NULL::timestamptz, NULL::bigint, NULL::bigint
-    \\FROM pg_class c JOIN pg_index x ON c.oid = x.indrelid JOIN pg_class i ON i.oid = x.indexrelid
-    \\  LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
-    \\WHERE c.relkind IN ('r', 't', 'm')
-;
-
-const user_indexes = all_indexes ++
-    \\ AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
 ;
 
 /// What CREATE EXTENSION takes.
@@ -113,6 +127,15 @@ const extensions = rows: {
     }
     break :rows rows;
 };
+
+const page_statistics =
+    \\relid, schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit,
+    \\toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit
+;
+
+const index_pages =
+    \\relid, indexrelid, schemaname, relname, indexrelname, idx_blks_read, idx_blks_hit
+;
 
 const own = [_]View.Entry{
     View.of(
@@ -173,21 +196,82 @@ const own = [_]View.Entry{
         \\JOIN pg_class c ON c.oid = s.seqrelid
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
     ),
-    // Nothing here counts what is read.
-    View.of("pg_statio_all_tables",
-        \\relid, schemaname, relname, heap_blks_read, heap_blks_hit, idx_blks_read, idx_blks_hit,
-        \\toast_blks_read, toast_blks_hit, tidx_blks_read, tidx_blks_hit
-    ,
+    // Nobody counts for which table a page was read.
+    View.of("pg_statio_all_tables", page_statistics,
         \\SELECT c.oid, n.nspname, c.relname, NULL::bigint, NULL::bigint, NULL::bigint,
         \\    NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint, NULL::bigint
         \\FROM pg_class c
         \\LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
         \\WHERE c.relkind IN ('r', 't', 'm')
     ),
-    View.of("pg_stat_user_tables", table_statistics, user_tables),
-    View.of("pg_stat_sys_tables", table_statistics, system_tables),
-    View.of("pg_stat_all_indexes", index_statistics, all_indexes),
-    View.of("pg_stat_user_indexes", index_statistics, user_indexes),
+    View.part("pg_statio", "user_tables", page_statistics),
+    View.part("pg_statio", "sys_tables", page_statistics),
+    View.of("pg_statio_all_indexes", index_pages,
+        \\SELECT relid, indexrelid, schemaname, relname, indexrelname, NULL::bigint, NULL::bigint
+        \\FROM pg_stat_all_indexes
+    ),
+    View.part("pg_statio", "user_indexes", index_pages),
+    View.part("pg_statio", "sys_indexes", index_pages),
+    View.part("pg_stat", "user_tables", table_statistics),
+    View.part("pg_stat", "sys_tables", table_statistics),
+    View.part("pg_stat", "user_indexes", index_statistics),
+    View.part("pg_stat", "sys_indexes", index_statistics),
+    View.of("pg_stat_database_conflicts",
+        \\datid, datname, confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin,
+        \\confl_deadlock, confl_active_logicalslot
+    ,
+        \\SELECT oid, datname, 0::bigint, 0::bigint, 0::bigint, 0::bigint, 0::bigint, 0::bigint
+        \\FROM pg_database
+    ),
+    View.of("pg_stat_ssl", "pid, ssl, version, cipher, bits, client_dn, client_serial, issuer_dn",
+        \\SELECT pid, false, NULL::text, NULL::text, NULL::integer, NULL::text, NULL::numeric,
+        \\    NULL::text
+        \\FROM pg_stat_activity
+        \\WHERE client_port IS NOT NULL
+    ),
+    View.of("pg_stat_gssapi",
+        \\pid, gss_authenticated, principal, encrypted, credentials_delegated
+    ,
+        \\SELECT pid, false, NULL::text, false, false
+        \\FROM pg_stat_activity
+        \\WHERE client_port IS NOT NULL
+    ),
+    View.empty("pg_prepared_xacts",
+        \\transaction xid, gid text, prepared timestamptz, owner name, database name
+    ),
+    View.empty("pg_stat_user_functions",
+        \\funcid oid, schemaname name, funcname name, calls int8, total_time float8,
+        \\self_time float8
+    ),
+    View.empty("pg_stat_progress_analyze",
+        \\pid int4, datid oid, datname name, relid oid, phase text, sample_blks_total int8,
+        \\sample_blks_scanned int8, ext_stats_total int8, ext_stats_computed int8,
+        \\child_tables_total int8, child_tables_done int8, current_child_table_relid oid
+    ),
+    View.empty("pg_stat_progress_basebackup",
+        \\pid int4, phase text, backup_total int8, backup_streamed int8, tablespaces_total int8,
+        \\tablespaces_streamed int8
+    ),
+    View.empty("pg_stat_progress_cluster",
+        \\pid int4, datid oid, datname name, relid oid, command text, phase text,
+        \\cluster_index_relid oid, heap_tuples_scanned int8, heap_tuples_written int8,
+        \\heap_blks_total int8, heap_blks_scanned int8, index_rebuild_count int8
+    ),
+    View.empty("pg_stat_progress_copy",
+        \\pid int4, datid oid, datname name, relid oid, command text, type text,
+        \\bytes_processed int8, bytes_total int8, tuples_processed int8, tuples_excluded int8
+    ),
+    View.empty("pg_stat_progress_create_index",
+        \\pid int4, datid oid, datname name, relid oid, index_relid oid, command text, phase text,
+        \\lockers_total int8, lockers_done int8, current_locker_pid int8, blocks_total int8,
+        \\blocks_done int8, tuples_total int8, tuples_done int8, partitions_total int8,
+        \\partitions_done int8
+    ),
+    View.empty("pg_stat_progress_vacuum",
+        \\pid int4, datid oid, datname name, relid oid, phase text, heap_blks_total int8,
+        \\heap_blks_scanned int8, heap_blks_vacuumed int8, index_vacuum_count int8,
+        \\max_dead_tuples int8, num_dead_tuples int8
+    ),
     View.of("pg_tables",
         \\schemaname, tablename, tableowner, tablespace, hasindexes, hasrules, hastriggers,
         \\rowsecurity

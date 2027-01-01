@@ -72,6 +72,7 @@ const mac_address = @import("mac_address.zig");
 const money = @import("money.zig");
 const point = @import("point.zig");
 const network_function = @import("network_function.zig");
+const usage_mod = @import("../tx/usage.zig");
 const vector_function = @import("vector_function.zig");
 const numeric_math = @import("numeric.zig");
 const search_function = @import("search_function.zig");
@@ -3658,6 +3659,9 @@ pub const ScanOp = struct {
     hidden_table: ?u32 = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
+    /// Hears how many rows there were.
+    usage: ?*usage_mod.Session = null,
+    row_count: u64 = 0,
     /// Rows that the reader has already.
     skipped: ?*const std.AutoHashMapUnmanaged(gin_index_mod.RowKey, void) = null,
     /// TABLESAMPLE: percent in [0, 100]. 100.0 = include all rows (no sampling).
@@ -3733,11 +3737,16 @@ pub const ScanOp = struct {
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
             if (self.skipped) |skipped| if (skipped.contains(entry.key[0..8].*)) continue;
+            self.row_count += 1;
             return entry;
         }
     }
 
     pub fn close(self: *ScanOp) void {
+        if (self.usage) |usage| {
+            if (self.opened) usage.noteScan(self.tree.root_page_id, self.row_count);
+        }
+        self.usage = null;
         if (self.lent) |*lent| lent.deinit();
         self.shared_names.close();
         if (self.cursor) |*c| c.deinit();
@@ -3776,6 +3785,11 @@ pub const IndexScanOp = struct {
     fetch_count: ?*u64 = null,
     /// Counts the entries that were read from the index.
     entry_count: ?*u64 = null,
+    /// Hears how many there were.
+    usage: ?*usage_mod.Session = null,
+    is_read: bool = false,
+    found_count: u64 = 0,
+    fetched_count: u64 = 0,
     lent: ?LentRow = null,
     /// The stored row that `lent` needs.
     held: []const u8 = "",
@@ -3850,15 +3864,19 @@ pub const IndexScanOp = struct {
     fn nextEntry(self: *IndexScanOp) ExecError!?Cursor.LentEntry {
         try interrupt.goOn();
         if (self.entry_count) |count| count.* += 1;
-        return self.entries.nextEntry() catch |err| switch (err) {
+        self.is_read = true;
+        const entry = self.entries.nextEntry() catch |err| return switch (err) {
             error.OutOfMemory => ExecError.OutOfMemory,
             else => ExecError.StorageError,
         };
+        if (entry != null) self.found_count += 1;
+        return entry;
     }
 
     /// The stored row with a key, or null if the statement cannot see it. The caller owns it.
     fn find(self: *IndexScanOp, key: []const u8) ExecError!?[]const u8 {
         if (self.fetch_count) |count| count.* += 1;
+        self.fetched_count += 1;
         var tree = BTree.init(self.pages, self.data_root_page_id);
         const found = tree.get(self.allocator, key) catch return ExecError.StorageError;
         const data = found orelse return null;
@@ -3868,6 +3886,11 @@ pub const IndexScanOp = struct {
     }
 
     pub fn close(self: *IndexScanOp) void {
+        if (self.usage) |usage| {
+            const index = self.entries.tree.root_page_id;
+            if (self.is_read) usage.noteSearch(index, self.found_count, self.fetched_count);
+        }
+        self.usage = null;
         self.allocator.free(self.held);
         self.held = "";
         if (self.lent) |*lent| lent.deinit();
@@ -3907,6 +3930,8 @@ pub const BitmapIndexScanOp = struct {
     pages: *Pages,
     index_root_page_id: u32,
     lookup_key: []const u8,
+    /// Hears how many there were.
+    usage: ?*usage_mod.Session = null,
 
     pub fn init(
         allocator: Allocator,
@@ -3928,6 +3953,7 @@ pub const BitmapIndexScanOp = struct {
     /// returned RowKeySet.
     pub fn scan(self: *BitmapIndexScanOp) ExecError!bitmap_mod.RowKeySet {
         const row_keys = try rowsWithKey(self, self.lookup_key);
+        if (self.usage) |usage| usage.noteSearch(self.index_root_page_id, row_keys.len, 0);
         return bitmap_mod.RowKeySet.fromOwnedUnsorted(
             self.allocator,
             row_keys,
@@ -4047,6 +4073,8 @@ pub const BitmapHeapScanOp = struct {
     row_key_set: ?bitmap_mod.RowKeySet = null,
     /// Current position in row_key_set.items.
     row_key_set_cursor: usize = 0,
+    /// Hears how many rows were read.
+    usage: ?*usage_mod.Session = null,
     col_defaults: ?[]const Value = null,
     /// The number of the table if the last of `col_names` are the hidden columns.
     hidden_table: ?u32 = null,
@@ -4113,6 +4141,8 @@ pub const BitmapHeapScanOp = struct {
     }
 
     pub fn close(self: *BitmapHeapScanOp) void {
+        if (self.usage) |usage| usage.of(self.data_root_page_id).fetched += self.row_key_set_cursor;
+        self.usage = null;
         self.shared_names.close();
         if (self.row_key_set) |*set| {
             set.deinit(self.allocator);
@@ -4139,6 +4169,8 @@ pub const GinIndexScanOp = struct {
     index_root_page_id: u32 = 0,
     /// How many of them have been read.
     cursor: usize = 0,
+    /// Hears how many rows were read.
+    usage: ?*usage_mod.Session = null,
     col_names: []const []const u8,
     col_defaults: ?[]const Value = null,
     /// The number of the table if the last of `col_names` are the hidden columns.
@@ -4167,6 +4199,7 @@ pub const GinIndexScanOp = struct {
         while (self.cursor < self.found.len) {
             const key = &self.found[self.cursor];
             self.cursor += 1;
+            if (self.usage) |usage| usage.of(self.data_root_page_id).fetched += 1;
             try interrupt.goOn();
             const read = tree.get(self.allocator, key) catch return ExecError.StorageError;
             const row_data = read orelse continue;

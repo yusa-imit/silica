@@ -30,6 +30,7 @@ const Snapshot = @import("strata").store.Snapshot;
 const Store = @import("strata").store.Store;
 const Storage = @import("../storage/storage.zig").Storage;
 const Uncancelable = @import("../util/uncancelable.zig").Uncancelable;
+const Usage = @import("../tx/usage.zig").Usage;
 
 pub const Options = struct {
     /// The directory of the archive. It is created if it is not there.
@@ -51,6 +52,8 @@ pub const Archive = struct {
     io: Io,
     gpa: Allocator,
     store: *Store,
+    /// Hears how far the archive is.
+    usage: *Usage,
     options: Options,
     dir: Io.Dir,
     /// See `claim`.
@@ -89,6 +92,7 @@ pub const Archive = struct {
             .io = io,
             .gpa = gpa,
             .store = &storage.store,
+            .usage = &storage.usage,
             .options = options,
             .dir = dir,
             .owner = owner,
@@ -159,6 +163,20 @@ pub const Archive = struct {
     /// Takes what has changed since the last call into the archive. After an error the archive is
     /// as it was, and the next call tries it again.
     pub fn step(self: *Archive) !void {
+        self.goForward() catch |err| {
+            if (err != error.Canceled) self.noteFailure();
+            return err;
+        };
+        self.usage.noteArchived(self.io, self.current.?.snapshot.lsn);
+    }
+
+    fn noteFailure(self: *Archive) void {
+        var snapshot = self.store.begin_read(self.io) catch return;
+        defer snapshot.end(self.io);
+        self.usage.noteArchiveFailure(self.io, snapshot.lsn);
+    }
+
+    fn goForward(self: *Archive) !void {
         if (self.current == null) return self.copy();
         {
             const guard: Uncancelable = .begin(self.io);

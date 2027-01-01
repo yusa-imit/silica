@@ -216,6 +216,7 @@ pub const NearestOp = struct {
         rest.col_defaults = scan.col_defaults;
         rest.hidden_table = scan.hidden_table;
         rest.reader = scan.reader;
+        rest.usage = scan.usage;
         rest.skipped = &self.given;
         self.enough.is_off = true;
     }
@@ -262,6 +263,7 @@ pub const NearestOp = struct {
             const distance = try self.distanceOf(arena, data orelse return error.StorageError);
             try group.append(arena, .{ .key = own.row, .distance = distance });
         }
+        self.db.usage.noteSearch(self.index.root_page_id, found.items.len, 0);
         const wider = self.width *| 4;
         // Nothing more can be reached, or it is about as much work to look at all rows.
         const is_last = found.items.len < self.width or
