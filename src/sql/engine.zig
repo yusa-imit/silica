@@ -46,6 +46,7 @@ const function_rows = @import("function_rows.zig");
 const foreign_key = @import("foreign_key.zig");
 const reason = @import("reason.zig");
 const rewrite = @import("rewrite.zig");
+const row_guess = @import("row_guess.zig");
 const search_entries = @import("search_entries.zig");
 const trigram = @import("trigram.zig");
 const select_plan = @import("select_plan.zig");
@@ -842,7 +843,9 @@ pub const PreparedStatement = struct {
         db.startStatement(&scope, self.shared.access) catch |err|
             return db.notStarted(err, self.shared.command);
         db.setStatementContext();
-        const is_current = self.shared.basis.isSame(&db.planBasis());
+        const is_current = self.shared.basis.isSame(&db.planBasis()) and
+            db.haveSizes(self.shared.logical.sizes) catch |err|
+                return try db.finishStatement(&scope, err);
         if (is_current) return try db.finishStatement(&scope, self.runPlan());
         if (replans != .never) {
             self.planAgain(&scope) catch |err| return try db.finishStatement(&scope, err);
@@ -3950,8 +3953,7 @@ pub const Database = struct {
         var plan = planner.plan(.{ .select = query.* }) catch |err|
             return self.planError(&planner, err);
         try view_plan.expand(self, arena, &plan);
-        var optimizer = Optimizer.init(arena);
-        const optimized = optimizer.optimize(plan) catch return EngineError.PlanError;
+        const optimized = try self.optimize(arena, plan);
         ops.common = around.common;
         ops.outer_row = around.outer_row;
         return self.openQuery(optimized, ops);
@@ -8267,9 +8269,35 @@ pub const Database = struct {
         planner.common = common;
         var logical = try planner.plan(.{ .select = query });
         try view_plan.expand(self, &plan.arena, &logical);
-        var optimizer: Optimizer = .init(&plan.arena);
-        plan.logical = try optimizer.optimize(logical);
+        plan.logical = try self.optimize(&plan.arena, logical);
         return plan;
+    }
+
+    /// The plan with the joins and conditions where they have the least to do.
+    fn optimize(self: *Database, arena: *AstArena, plan: LogicalPlan) EngineError!LogicalPlan {
+        var guesser: row_guess.Guesser = .init(self);
+        defer guesser.deinit();
+        // The order of the statement, as PostgreSQL has it with this.
+        const is_written = std.mem.eql(u8, self.config.get("join_collapse_limit").?, "1");
+        var optimizer: Optimizer = .init(arena);
+        if (!is_written) optimizer.guesser = &guesser;
+        var best = optimizer.optimize(plan) catch return EngineError.OutOfMemory;
+        best.sizes = try arena.allocator().dupe(planner_mod.TableSize, guesser.sizes.items);
+        return best;
+    }
+
+    /// Whether the tables still are about as large as they were for a plan.
+    fn haveSizes(self: *Database, sizes: []const planner_mod.TableSize) EngineError!bool {
+        // It does not matter which of two small tables is the smaller one.
+        const small = 1000;
+        const factor_max = 4;
+        for (sizes) |*size| {
+            var tree: BTree = .init(self.pages, size.root_page_id);
+            const row_count = tree.guessEntryCount() catch return EngineError.StorageError;
+            const now, const before = .{ @max(small, row_count), @max(small, size.row_count) };
+            if (now > before * factor_max or before > now * factor_max) return false;
+        }
+        return true;
     }
 
     /// The error of an expression for an error in a query inside it.
@@ -9713,8 +9741,7 @@ pub const Database = struct {
         const typed = try self.withSharedTypes(arena, stmt, needs_types, parameters, shown);
         var plan = try self.plainPlan(arena, typed);
         try view_plan.expand(self, arena, &plan);
-        var optimizer = Optimizer.init(arena);
-        var best = optimizer.optimize(plan) catch return EngineError.PlanError;
+        var best = try self.optimize(arena, plan);
         const effects = &self.catalog.effects;
         best.changes_sequences = stmt == .select and
             (effects.changes_sequences or sequence_text.changesSequences(&stmt));

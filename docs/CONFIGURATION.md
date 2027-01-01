@@ -112,9 +112,10 @@ These are kept and shown, so that programs that set them can go on:
 So are those for the planner of PostgreSQL: the ones that begin with `enable_`, `geqo` and `jit_`, all costs such as
 `random_page_cost`, all numbers of parallel workers, `constraint_exclusion`, `cursor_tuple_fraction`,
 `default_statistics_target`, `effective_cache_size`, `effective_io_concurrency`, `from_collapse_limit`,
-`hash_mem_multiplier`, `join_collapse_limit`, `maintenance_io_concurrency`, `plan_cache_mode`,
-`recursive_worktable_factor` and `temp_buffers`. Silica finds its plans without them, so `SET enable_seqscan = off` does
-not make it use an index. [EXPLAIN](SQL_REFERENCE.md#explain) shows what it does.
+`hash_mem_multiplier`, `maintenance_io_concurrency`, `plan_cache_mode`, `recursive_worktable_factor` and `temp_buffers`.
+Silica finds its plans without them, so `SET enable_seqscan = off` does not make it use an index.
+[EXPLAIN](SQL_REFERENCE.md#explain) shows what it does. The one that it looks at is `join_collapse_limit`: with 1, the
+tables of a query are joined [in the order of FROM](SQL_REFERENCE.md#the-order-of-joins). All other values do the same.
 
 The settings of the extension [`vector`](SQL_REFERENCE.md#vector) that begin with `hnsw.` and `ivfflat.` change nothing
 either, because a query for the nearest vectors reads all of them.

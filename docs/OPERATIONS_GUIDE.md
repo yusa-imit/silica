@@ -493,7 +493,9 @@ These are the numbers that PostgreSQL has, except that `most_common_elems` and t
 the columns of `pg_stat_user_tables` and `pg_stat_user_indexes` that count what is read and written, because
 nothing counts that. A query for indexes with `idx_scan = 0` gives no rows, whether they are used or not.
 
-A query finds out by itself how many rows an index has for a condition, so ANALYZE is not needed for that.
+A query finds out by itself how many rows an index has for a condition, so ANALYZE is not needed for that. It helps a
+query with three tables or more, whose [order](SQL_REFERENCE.md#the-order-of-joins) depends on how many rows are left of
+each: `status = 'open'` can be one row of a thousand or nearly all, and without an index only ANALYZE knows.
 
 ### REINDEX
 

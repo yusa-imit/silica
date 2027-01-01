@@ -110,6 +110,8 @@ test "a join has the same rows with and without indexes" {
         count += 1;
     }
     for (indexes) |sql| try session.run(sql);
+    // Each case is about the order of its FROM.
+    try session.run("SET join_collapse_limit = 1");
     for (queries, answers) |case, answer| {
         const query, const scan_count = case;
         errdefer std.log.err("{s}", .{query});

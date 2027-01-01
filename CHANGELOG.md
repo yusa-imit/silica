@@ -874,6 +874,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are read once if that takes longer. `WHERE EXISTS (SELECT 1 FROM users u WHERE u.id = p.user_id AND u.email = '...')`
   looked at each post, and now finds those of the user in an index. With 50,000 posts, the first takes 0.4 ms and not
   14 ms, and the second 0.1 ms and not 20 ms.
+- **Joins of three tables and more begin with the table that has the fewest rows to look at**, and no longer with the
+  first one of FROM. That depends on the sizes of the tables, on the conditions, and on what ANALYZE has found out,
+  which no query used before. A report that joins six tables, with 120,000 items sold, takes 15 ms and not 34. The rows
+  of a query without ORDER BY can come in another order than before. `SET join_collapse_limit = 1` keeps the order of
+  FROM.
+  See [The order of joins](docs/SQL_REFERENCE.md#the-order-of-joins).
 - **A subquery for each row runs once for all of them if that is faster**: `WHERE (SELECT count(*) FROM comments c
   WHERE c.post_id = p.id) > 5` for 100,000 posts takes 0.23 s and not 1.9. This also holds for EXISTS and NOT EXISTS.
 - **Joins, ORDER BY and window functions keep less in memory**, and are faster: of each row only what the query reads,
