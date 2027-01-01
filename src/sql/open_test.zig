@@ -134,6 +134,25 @@ test "a symbolic link to a database finds its WAL file" {
     try expectRowCount(3, &db);
 }
 
+test "a symbolic link to a file that is not there makes the database where it points to" {
+    // Windows allows links only to administrators.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    try fixture.tmp.dir.symLink(io, "test.db", "link.db", .{});
+    {
+        var db = try Database.open(io, allocator, try fixture.path("link.db"), .{});
+        defer db.close();
+        try exec(&db, "CREATE TABLE t (id INTEGER)");
+        try exec(&db, "INSERT INTO t VALUES (1)");
+    }
+    const link = try fixture.tmp.dir.statFile(io, "link.db", .{ .follow_symlinks = false });
+    try std.testing.expectEqual(.sym_link, link.kind);
+    var db = try Database.open(io, allocator, try fixture.path("test.db"), .{});
+    defer db.close();
+    try expectRowCount(1, &db);
+}
+
 test "the WAL file of a deleted database is kept, but not used" {
     const log_level = std.testing.log_level;
     std.testing.log_level = .err; // A log that is set aside is logged as a warning.

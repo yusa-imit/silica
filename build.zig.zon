@@ -11,10 +11,10 @@
         .strata = .{
             // v0.7.0, reading the pages as they were at a savepoint, transactions with a long log, one
             // sync for all commits that wait for it, into blocks that were written before, writing back
-            // while others commit, a check of page 1 that takes 35 ns, and what has changed between two
-            // commits
-            .url = "https://github.com/yusa-imit/strata/archive/07087be3cbd544e261734b2581941a905bec15c4.tar.gz",
-            .hash = "strata-0.7.0-eginAZASIwAX_MRrQKLOnhtM4LTU_Eq9zxT3hsjCIx9K",
+            // while others commit, a check of page 1 that takes 35 ns, what has changed between two
+            // commits, and a new store that is there as a whole or not at all
+            .url = "https://github.com/yusa-imit/strata/archive/acc2433a61d81df5432a9e82441730242b100d18.tar.gz",
+            .hash = "strata-0.7.0-eginAS5BIwAnEj3izuDZtPPynIQN2cSSJPRCJrZJhOQo",
         },
         .synod = .{
             // v0.6.0, a new server that is a voter only when the group can go on with it, one sync for
