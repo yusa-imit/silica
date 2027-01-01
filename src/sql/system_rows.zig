@@ -2102,6 +2102,24 @@ pub const Rows = struct {
             .granted = !lock.is_waiting,
             .fastpath = false,
         });
+        const sessions = try advisory.activities(db.io, self.arena);
+        const transaction = for (sessions) |*doing| {
+            if (doing.facts.transaction) |number| break number;
+        } else null;
+        for (sessions) |*doing| {
+            const facts = &doing.facts;
+            if (facts.transaction == null and facts.wait != .turn) continue;
+            const has_it = facts.transaction != null;
+            try self.add(.pg_locks, .{
+                .locktype = "transactionid",
+                .transactionid = facts.transaction orelse transaction,
+                .pid = doing.session,
+                .mode = if (has_it) "ExclusiveLock" else "ShareLock",
+                .granted = has_it,
+                .fastpath = false,
+                .waitstart = if (has_it) null else momentOf(facts.wait_began_at),
+            });
+        }
     }
 
     /// The ones of this session.
@@ -2196,6 +2214,7 @@ pub const Rows = struct {
                 .state_change = if (is_own) null else momentOf(facts.state_began_at),
                 .wait_event_type = wait[0],
                 .wait_event = wait[1],
+                .backend_xid = facts.transaction,
                 .state = if (is_own) null else stateName(facts.state),
                 .query = facts.query.slice(),
                 .backend_type = if (is_own) "background worker" else "client backend",

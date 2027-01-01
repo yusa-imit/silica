@@ -297,7 +297,8 @@ It has a row for each session, and all sessions can see all of it. The columns a
 | `wait_event_type`, `wait_event` | TEXT | What the session waits for, or NULL. See below |
 | `backend_type` | TEXT | `client backend`, or `background worker` for the session that the server keeps for itself |
 
-`leader_pid`, `client_hostname`, `backend_xid`, `backend_xmin` and `query_id` are always NULL.
+`backend_xid` is the number of the transaction while it changes something. `leader_pid`, `client_hostname`,
+`backend_xmin` and `query_id` are always NULL.
 
 | `wait_event_type` | `wait_event` | The session waits for |
 |--------|------|-------------|
@@ -339,26 +340,30 @@ SELECT locktype, mode, pid, classid, objid, granted
 FROM pg_locks;
 ```
 
-It has the [advisory locks](SQL_REFERENCE.md#advisory-locks) of all sessions. What a transaction changes, or has read
-with `FOR UPDATE`, is not there: one session at a time can change the database.
+One session at a time can change the database. It has a row with the `locktype` `transactionid`, and so has each one
+that waits for its end. There are no rows for single tables. The [advisory locks](SQL_REFERENCE.md#advisory-locks) of
+all sessions are there too.
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `locktype` | TEXT | `advisory` |
+| `locktype` | TEXT | `transactionid` or `advisory` |
+| `transactionid` | XID | The number of the transaction that changes something, also for those that wait for it |
 | `mode` | TEXT | `ExclusiveLock` or `ShareLock` |
 | `pid` | INTEGER | The session, as `pg_backend_pid()` gives it there |
 | `classid`, `objid` | OID | The upper and the lower half of the number of an advisory lock, or its two numbers |
 | `objsubid` | SMALLINT | 1 if the lock is on one number, 2 if it is on two |
 | `granted` | BOOLEAN | FALSE while the session waits for the lock |
+| `waitstart` | TIMESTAMPTZ | Since when it waits to change something. NULL for an advisory lock |
 
 **Who waits for whom:**
 
 ```sql
-SELECT waiting.pid AS waits, holder.pid AS has_it
-FROM pg_locks waiting
-JOIN pg_locks holder USING (locktype, classid, objid, objsubid)
-WHERE holder.granted AND NOT waiting.granted;
+SELECT waiting.pid, waiting.query, holder.pid AS waits_for, holder.state, holder.query AS its_last_query
+FROM pg_stat_activity waiting
+JOIN pg_stat_activity holder ON holder.pid = ANY (pg_blocking_pids(waiting.pid));
 ```
+
+If its `state` is `idle in transaction`, a program has begun a transaction and not ended it.
 
 ### 3. What Takes Space
 
@@ -585,10 +590,9 @@ It says why, on stderr or in `journalctl -u silica`:
 `could not obtain lock` after five seconds: another transaction has changed something and is still open. Find it:
 
 ```sql
-SELECT pid, usename, application_name, now() - xact_start AS age, query
+SELECT pid, usename, application_name, now() - xact_start AS age, state, query
 FROM pg_stat_activity
-WHERE state LIKE 'idle in transaction%'
-ORDER BY xact_start;
+WHERE backend_xid IS NOT NULL;
 ```
 
 `pg_terminate_backend(pid)` ends that session. Against the next time, `idle_in_transaction_session_timeout` ends those

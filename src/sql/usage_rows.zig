@@ -130,8 +130,7 @@ pub fn addDatabase(rows: *Rows) !void {
         // Nothing is put into files that a statement needs only for itself.
         .temp_files = 0,
         .temp_bytes = 0,
-        // Nobody who writes waits for another one who waits.
-        .deadlocks = 0,
+        .deadlocks = totals.deadlocks,
         .blk_read_time = 0,
         .blk_write_time = 0,
         .session_time = millisecondsOf(sessions.micros),

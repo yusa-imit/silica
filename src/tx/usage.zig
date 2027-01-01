@@ -62,6 +62,8 @@ pub const Totals = struct {
     inserted: u64 = 0,
     updated: u64 = 0,
     deleted: u64 = 0,
+    /// Statements that had to end because sessions waited for each other.
+    deadlocks: u64 = 0,
 
     fn add(self: *Totals, counts: *const Counts) void {
         self.returned +|= counts.scanned +| counts.found;
@@ -157,6 +159,12 @@ pub const Usage = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.sessions.add(io, facts);
+    }
+
+    pub fn noteDeadlock(self: *Usage, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.totals.deadlocks += 1;
     }
 
     /// The archive has everything up to a commit.

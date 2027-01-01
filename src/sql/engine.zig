@@ -2498,6 +2498,7 @@ pub const Database = struct {
         if (txn.lease) |lease| self.pages.releaseLease(lease);
         txn.lease = null;
         txn.xid = xid;
+        self.advisory_locks.activity.setTransaction(self.io, xid);
     }
 
     /// How long a session waits for its turn to write until it looks whether it still should.
@@ -2514,7 +2515,13 @@ pub const Database = struct {
             if (outcome) |_| return else |err| if (err != error.Timeout) return storageError(err);
             left_ms -= time_ms;
             if (left_ms == 0) return EngineError.LockConflict;
-            if (seen.facts.wait == null) seen.setWait(self.io, .turn);
+            if (seen.facts.wait == null) {
+                seen.setWait(self.io, .turn);
+                if (self.advisory_locks.waitsInCircle(self.io)) {
+                    self.storage.usage.noteDeadlock(self.io);
+                    return EngineError.DeadlockDetected;
+                }
+            }
             try interrupt.look();
         }
     }
@@ -2543,6 +2550,11 @@ pub const Database = struct {
     }
 
     // ── For pg_stat_activity ──
+
+    fn noteChangesEnd(self: *Database) void {
+        const seen = &self.advisory_locks.activity;
+        if (seen.facts.transaction != null) seen.setTransaction(self.io, null);
+    }
 
     /// Tells the other sessions which query this one runs.
     pub fn noteQuery(self: *Database, text: []const u8) void {
@@ -2605,6 +2617,8 @@ pub const Database = struct {
             };
         }
         self.listener.prepare(self.io);
+        // Others have their turn while the commit is on its way to the disk.
+        self.noteChangesEnd();
         if (self.pages.is_writing) self.pages.commit() catch |err| {
             log.warn("commit failed: {t}", .{err});
             return storageError(err);
@@ -2718,6 +2732,7 @@ pub const Database = struct {
         const txn = &(self.current_txn orelse return);
         self.usage.end(txn.is_committed);
         self.cursors.endTransaction(false);
+        self.noteChangesEnd();
         if (self.pages.is_writing) self.pages.rollback();
         self.config.rollback(); // A transaction that was committed has no changes left.
         self.listener.rollback(self.io);
@@ -2733,6 +2748,7 @@ pub const Database = struct {
         txn.is_failed = true;
         txn.forgetSavepoints(0);
         self.cursors.endTransaction(false);
+        self.noteChangesEnd();
         if (self.pages.is_writing) self.pages.rollback();
         self.listener.rollback(self.io);
         self.advisory_locks.giveBackTo(self.io, 0);

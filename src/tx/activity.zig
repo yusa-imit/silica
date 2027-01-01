@@ -37,6 +37,10 @@ pub const Facts = struct {
     kind: Kind = .program,
     state: State = .idle,
     wait: ?Wait = null,
+    wait_began_at: ?i64 = null,
+    /// The number of its transaction, while that changes something. One session at a time has one,
+    /// and the others wait for their turn.
+    transaction: ?u64 = null,
     /// The name that the client has given, and its place. Empty without a client.
     user: Text(64) = .{},
     address: Text(64) = .{},
@@ -134,9 +138,18 @@ pub const Activity = struct {
     }
 
     pub fn setWait(self: *Activity, io: Io, wait: ?Wait) void {
+        const now = if (wait == null) null else nowIn(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.facts.wait = wait;
+        self.facts.wait_began_at = now;
+    }
+
+    /// Null when the changes are over.
+    pub fn setTransaction(self: *Activity, io: Io, number: ?u64) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.facts.transaction = number;
     }
 };
 

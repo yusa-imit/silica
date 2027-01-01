@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Who waits for whom**: `pg_blocking_pids(pid)` gives the sessions that one waits for, and `pg_locks` has rows for the
+  one that changes something and for those that wait for its end. It had only advisory locks, so a query for what
+  blocks a session found nothing. See [Lock Monitoring](docs/OPERATIONS_GUIDE.md#2-lock-monitoring-pg_locks).
 - **Programs that watch servers of PostgreSQL see the servers of a group**: `pg_stat_replication` says which of them the
   leader hears from and how far each is, and `pg_stat_wal_receiver` and `pg_last_wal_replay_lsn()` do so on the others.
   New is the type `pg_lsn` for a place in the log, which counts commits, with `pg_current_wal_lsn()` and
@@ -525,6 +528,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- A session that waited for an advisory lock while the one that had it waited to change something got no error until
+  `lock_timeout`, and without that none at all. One of them gets the error 40P01 now.
 - **The `WHEN` of a trigger took a list, a range or a `tsvector` of the row for a text.** `NEW.tags @> '{new}'` was the
   error "invalid input syntax for type json", which stopped the INSERT, and `NEW.words @@ '!old'` could be wrong.
 - `DROP EXTENSION ... CASCADE` and `DROP TYPE ... CASCADE` counted an index with an expression and a condition twice, and

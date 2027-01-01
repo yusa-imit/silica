@@ -476,7 +476,7 @@ pub const tables = [_]Table{
     ),
     .of(.pg_locks, 12073,
         \\locktype text?, database oid?, relation oid?, page int4?, tuple int8?, virtualxid text?,
-        \\transactionid oid?, classid oid?, objid oid?, objsubid int2?, virtualtransaction text?,
+        \\transactionid xid?, classid oid?, objid oid?, objsubid int2?, virtualtransaction text?,
         \\pid int4?, mode text?, granted bool?, fastpath bool?, waitstart timestamptz?
     ),
     .of(.pg_cursors, 12077,
@@ -504,7 +504,7 @@ pub const tables = [_]Table{
         \\application_name text?, client_addr inet?, client_hostname text?, client_port int4?,
         \\backend_start timestamptz?, xact_start timestamptz?, query_start timestamptz?,
         \\state_change timestamptz?, wait_event_type text?, wait_event text?, state text?,
-        \\backend_xid oid?, backend_xmin oid?, query_id int8?, query text?, backend_type text?
+        \\backend_xid xid?, backend_xmin xid?, query_id int8?, query text?, backend_type text?
     ),
     .of(.pg_stat_all_indexes, 12183,
         \\relid oid?, indexrelid oid?, schemaname name?, relname name?, indexrelname name?,
