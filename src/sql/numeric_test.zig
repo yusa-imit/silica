@@ -14,7 +14,8 @@ const Session = @import("answer_test.zig").Session;
 fn randomNumeric(random: std.Random) !Numeric {
     if (random.uintLessThan(u8, 4) > 0) {
         const value = random.int(i64) >> random.uintLessThan(u6, 63);
-        return .of(value, random.uintAtMost(u16, 9));
+        const scale_max: u16 = if (random.boolean()) 9 else numeric.short_digits_max;
+        return .of(value, random.uintAtMost(u16, scale_max));
     }
     var digits: [300]u8 = undefined;
     const count = random.uintAtMost(usize, digits.len);

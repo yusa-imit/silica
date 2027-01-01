@@ -1697,6 +1697,9 @@ noinline fn evalOperands(
     if (isComparisonOp(op)) return truthValue(try compareOperands(gpa, op, left, right));
     if (op == .concat) return joinOperands(gpa, left, right);
     if (op == .ts_match) return matchOperands(gpa, left, right);
+    if (arithmetic.isNumber(left.value) and arithmetic.isNumber(right.value)) {
+        return evalBinaryOp(gpa, op, left.value, right.value);
+    }
     const has_array = left.value == .array or right.value == .array;
     if (has_array and (op == .json_contains or op == .json_contained_by)) {
         const a = try left.valueBeside(gpa, right.value);
