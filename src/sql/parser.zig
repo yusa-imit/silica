@@ -3303,7 +3303,7 @@ pub const Parser = struct {
 
     fn systemTypeNamed(name: []const u8, modifier: *ast.TypeModifier) ?ast.DataType {
         if (std.mem.eql(u8, name, "name")) return .type_name;
-        for ([_]extended.Kind{ .bit, .varbit }) |kind| if (std.mem.eql(u8, name, kind.name())) {
+        if (extended.Kind.ofName(name)) |kind| if (kind.isOfSystem()) {
             modifier.precision = @backingInt(kind);
             return .type_extended;
         };
@@ -3374,8 +3374,8 @@ pub const Parser = struct {
         void,
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
-        const names = "timetz money xml xid pg_lsn regoperator " ++
-            "macaddr macaddr8 point line lseg box path polygon circle void record";
+        const names = "timetz xml xid pg_lsn regoperator " ++
+            "point line lseg box path polygon circle void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
         while (words.next()) |word| pairs = pairs ++ .{.{word}};

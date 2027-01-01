@@ -23,6 +23,7 @@ const ExecError = executor.ExecError;
 const Row = executor.Row;
 const RowIterator = executor.RowIterator;
 const Value = executor.Value;
+const money = @import("money.zig");
 const numeric = @import("numeric.zig");
 const OwnAggregate = @import("aggregate_step.zig").OwnAggregate;
 const rootOf = @import("numeric_function.zig").rootOf;
@@ -52,7 +53,7 @@ pub const Accumulator = struct {
     /// How many values the function has taken.
     count: i64 = 0,
     sum: Sum = .{},
-    /// The value of min and max.
+    /// The value of min and max, and the sum of MONEY.
     best: Value = .null_value,
     truth: ?bool = null,
     bits: ?i64 = null,
@@ -128,7 +129,7 @@ pub const Accumulator = struct {
         switch (self.func) {
             .count, .count_star => {},
             .sum, .avg => if (args[0] == .extended)
-                try self.addVector(args[0].extended)
+                try self.addExtended(args[0].extended)
             else
                 try self.sum.add(self.gpa, args[0]),
             .min => try self.keepBest(args[0], .lt),
@@ -285,6 +286,8 @@ pub const Accumulator = struct {
             .count, .count_star, .regr_count => .{ .integer = self.count },
             .sum, .avg => if (self.vectors) |vectors|
                 .{ .extended = try vectors.result(self.gpa, self.count) }
+            else if (self.best == .extended)
+                try self.best.dupe(self.gpa)
             else if (func == .sum)
                 self.sum.total(self.gpa)
             else
@@ -344,8 +347,16 @@ pub const Accumulator = struct {
         };
     }
 
-    fn addVector(self: *Accumulator, value: []const u8) Error!void {
-        if (!extended.Kind.ofValue(value).isVector()) return error.TypeError;
+    /// For `sum` and `avg` of vectors, and for `sum` of MONEY.
+    fn addExtended(self: *Accumulator, value: []const u8) Error!void {
+        if (!extended.Kind.ofValue(value).isVector()) {
+            if (self.func != .sum) return error.TypeError;
+            const before = if (self.best == .extended) self.best.extended else null;
+            const sum = try money.sumOf(self.gpa, before, value);
+            self.best.free(self.gpa);
+            self.best = .{ .extended = sum };
+            return;
+        }
         const vectors = self.vectors orelse created: {
             const vectors = try self.gpa.create(VectorSum);
             vectors.* = .init(if (self.func == .sum) .sum else .avg);

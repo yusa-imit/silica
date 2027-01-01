@@ -68,6 +68,8 @@ const json_fields = @import("json_fields.zig");
 const json_function = @import("json_function.zig");
 const json_path_function = @import("json_path_function.zig");
 const Network = @import("network.zig").Network;
+const mac_address = @import("mac_address.zig");
+const money = @import("money.zig");
 const network_function = @import("network_function.zig");
 const vector_function = @import("vector_function.zig");
 const numeric_math = @import("numeric.zig");
@@ -1722,6 +1724,8 @@ noinline fn evalOperands(
         }
     }
     if (try applyToBits(gpa, op, left, right)) |value| return value;
+    if (try mac_address.apply(gpa, op, left.value, right.value)) |value| return value;
+    if (try money.apply(gpa, op, left.value, right.value)) |value| return value;
     if (hstore_function.isBeside(left.value, right.value)) {
         return try hstore_function.apply(gpa, op, left.value, right.value) orelse
             missingOperator(op, left.value, right.value);
@@ -2672,6 +2676,7 @@ noinline fn evalUnaryOp(gpa: Allocator, op: ast.UnaryOp, side: Operand) EvalErro
         if (operand == .inet or operand == .cidr) return network_function.otherBits(&.{operand});
         if (operand == .integer) return .{ .integer = ~operand.integer };
         if (try bits_function.inverted(gpa, operand)) |value| return value;
+        if (try mac_address.inverted(gpa, operand)) |value| return value;
         return cast_failure.missingPrefix(@as(EvalError, EvalError.TypeError), "~", operand);
     }
     std.debug.assert(op == .negate);

@@ -158,6 +158,9 @@ pub const cid = 29;
 pub const oidvector = 30;
 pub const json = 114;
 pub const cidr = 650;
+pub const macaddr8 = 774;
+pub const money = 790;
+pub const macaddr = 829;
 pub const float4 = 700;
 pub const float8 = 701;
 pub const unknown = 705;
@@ -201,6 +204,9 @@ pub const types = [_]Type{
     .of(float4, "float4", "real", 4, 'N', 1021, 'i'),
     .of(float8, "float8", "double precision", 8, 'N', 1022, 'd'),
     .of(unknown, "unknown", "unknown", -2, 'X', 0, 'c'),
+    .of(macaddr8, "macaddr8", "macaddr8", 8, 'U', 775, 'i'),
+    .of(money, "money", "money", 8, 'N', 791, 'd'),
+    .of(macaddr, "macaddr", "macaddr", 6, 'U', 1040, 'i'),
     .of(inet, "inet", "inet", -1, 'I', 1041, 'i'),
     .of(bpchar, "bpchar", "character", -1, 'S', 1014, 'i'),
     .of(varchar, "varchar", "character varying", -1, 'S', 1015, 'i'),
@@ -283,7 +289,7 @@ pub fn numberOf(target: Target) ?u32 {
         .@"enum", .citext => null,
         .extended => {
             const kind = target.extendedKind() orelse return null;
-            return if (kind.isBits()) kind.numbers().type else null;
+            return if (kind.isOfSystem()) kind.numbers().type else null;
         },
         .untyped => if (polymorphic.Kind.of(target)) |kind| kind.number() else null,
         .integer => if (target.objectType()) |object| switch (object) {

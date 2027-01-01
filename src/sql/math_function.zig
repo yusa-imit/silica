@@ -15,6 +15,7 @@ const arithmetic = @import("arithmetic.zig");
 const cast = @import("cast.zig");
 const error_function = @import("error_function.zig");
 const function_mod = @import("function.zig");
+const mac_address = @import("mac_address.zig");
 const numeric = @import("numeric.zig");
 const Numeric = numeric.Numeric;
 const numeric_function = @import("numeric_function.zig");
@@ -79,7 +80,11 @@ pub const functions = [_]Entry{
     .{ "tand", ofReal(angle_in_degrees.tan) },
     .{ "tanh", ofReal(tanh) },
     .{ "trim_scale", decimal(&.{.decimal}, 1, trimScale) },
-    .{ "trunc", decimal(&.{ .number, .integer }, 1, trunc) },
+    .{ "trunc", function: {
+        var function = decimal(&.{ .number, .integer }, 1, trunc);
+        function.others = &.{mac_address.trunc};
+        break :function function;
+    } },
     .{ "width_bucket", function: {
         var function = decimal(&.{ .number, .number, .number, .integer }, 4, widthBucket);
         function.others = &.{decimal(&.{ .element, .array }, 2, bucketAmong)};

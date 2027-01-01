@@ -34,6 +34,8 @@ const enum_functions = @import("array_function.zig").enum_functions;
 const TableFunction = @import("json_function.zig").TableFunction;
 const set_function = @import("set_function.zig");
 const Parser = @import("parser.zig").Parser;
+const mac_address = @import("mac_address.zig");
+const money = @import("money.zig");
 const network_function = @import("network_function.zig");
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
@@ -3958,6 +3960,7 @@ const Typing = struct {
                     const own = try self.typeOf(unary.operand, scope);
                     const operand = self.typeWith(unary.operand, own, integer);
                     if (bits_function.isOwn(operand)) return bits_function.bit;
+                    if (mac_address.isOwn(operand)) return operand;
                     return if (operand.column_type == .cidr) plain(.inet) else operand;
                 },
             },
@@ -3976,7 +3979,8 @@ const Typing = struct {
                     return target;
                 }
                 const is_there = range_function.canCast(own, target) and
-                    bits_function.canCast(own, target);
+                    bits_function.canCast(own, target) and
+                    mac_address.canCast(own, target) and money.canCast(own, target);
                 if (own.isOtherOwn(target) or own.isNoEnumOf(target) or !is_there) {
                     const text = "cannot cast type {f} to {f}";
                     const from: TypeName = .{ .target = own };
@@ -4435,14 +4439,17 @@ const Typing = struct {
         return operator.result;
     }
 
-    /// The type of an operator with bits at one side. Null if there is no such operator.
+    /// The type of an operator with bits, the address of a card or MONEY at one side. Null if there
+    /// is no such operator.
     fn bitsType(self: *Typing, op: ast.BinaryOp, sides: *const Sides) Error!?Target {
-        const target = bits_function.resultOf(op, sides.a, sides.b) orelse return null;
+        const target = bits_function.resultOf(op, sides.a, sides.b) orelse
+            mac_address.resultOf(op, sides.a, sides.b) orelse
+            money.resultOf(op, sides.a, sides.b) orelse return null;
         if (op == .left_shift or op == .right_shift) {
             try self.give(sides.right, integer);
             return target;
         }
-        // One of the two has bits, and a text beside it becomes some.
+        // A text beside a value of the type becomes one too.
         if (!isTyped(sides.a)) try self.give(sides.left, withoutLength(sides.b));
         if (!isTyped(sides.b)) try self.give(sides.right, withoutLength(sides.a));
         return target;
@@ -5218,9 +5225,10 @@ const Typing = struct {
         types: []const Target,
     ) Error!Target {
         const has_order = std.mem.eql(u8, lower, "min") or std.mem.eql(u8, lower, "max");
-        const lacks_order = types.len == 1 and
+        const has_money = types.len == 1 and money.isOwn(types[0]);
+        const lacks_order = types.len == 1 and !has_money and
             (types[0].column_type == .extended or range_function.isRange(types[0]));
-        if (has_order and lacks_order) {
+        if ((has_order and lacks_order) or (has_money and std.mem.eql(u8, lower, "avg"))) {
             return call_failure.tellTypes(@as(Error, error.InvalidValue), lower, types);
         }
         if (range_function.resultOf(lower, types)) |target| {
@@ -5232,6 +5240,7 @@ const Typing = struct {
         if (types.len > 0 and bits_function.isOwn(types[0]) and bits_function.givesBits(lower)) {
             return bits_function.bit;
         }
+        if (mac_address.resultOfCall(lower, types)) |target| return target;
         if (self.source.zone_use) |use| {
             const has_zone = for (types) |own| {
                 if (own.column_type == .timestamptz) break true;
