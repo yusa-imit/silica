@@ -1680,6 +1680,10 @@ class Generator:
         if kind == "integer" and self.random.random() < 0.2:
             return self.distance_window(depth, scope)
         ids = [column for column in scope if column.text.endswith(".id")]
+        if not all(table.has_key for table in self.tables):
+            # Two rows can have the same id. Nobody sees in which order equal ones come.
+            names = [column.text.removesuffix(".id") for column in ids]
+            ids += [Node("text", f"CAST({name} AS TEXT)") for name in names if name[0] != "j"]
         order = ", ".join("{%d}" for _ in ids)
         children = [
             self.expression(kind, depth - 1, scope),

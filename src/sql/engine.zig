@@ -5030,7 +5030,7 @@ pub const Database = struct {
         const scan = indexableScan(source) orelse
             return self.buildOrderedJoin(source, predicate, items, row_goal, wanted, ops);
         if (scan.is_partitioned) {
-            const rows = try partition_scan.openOrdered(
+            const ordered = try partition_scan.openOrdered(
                 self,
                 scan,
                 predicate,
@@ -5040,8 +5040,8 @@ pub const Database = struct {
                 ops,
             ) orelse return null;
             const order: SortOp.SortedBy =
-                .{ .item_count = items.len, .whole_max = std.math.maxInt(usize) };
-            return .{ .rows = try self.insideOuterRow(rows, ops), .sorted_by = order };
+                .{ .item_count = ordered.item_count, .whole_max = std.math.maxInt(usize) };
+            return .{ .rows = try self.insideOuterRow(ordered.rows, ops), .sorted_by = order };
         }
         const held = self.holdTable(scan.table) catch return null;
         defer held.release();
