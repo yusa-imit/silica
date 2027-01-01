@@ -3548,7 +3548,8 @@ The parts behind RETURNS can have any order. A body with quotes in it reads best
   an error of the call.
 - A function can call others and itself. Without an end, it is the error `stack depth limit exceeded` (54001).
 - A type can be `table.column%TYPE`, and behind RETURNS the name of a table, for a row of it. `record` is a row
-  of any kind.
+  of any kind. As a parameter, in PL/pgSQL, it has the columns of the row that the call gives: `label(u)` in
+  `SELECT label(u) FROM users u`.
 - `VARIADIC names TEXT[]` takes any number of arguments, `join('-', 'a', 'b')`, or one array, `join('-', VARIADIC a)`.
 - `SECURITY DEFINER` lets it work with the [privileges](#roles-and-privileges) of its owner, and not of whoever calls
   it.

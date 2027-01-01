@@ -540,6 +540,10 @@ test "whole rows in queries and functions" {
     try expectAnswers("row_type_use");
 }
 
+test "parameters that are a row of any type" {
+    try expectAnswers("record_parameter");
+}
+
 test "calls with rows of a table" {
     try expectAnswers("row_type_call");
 }

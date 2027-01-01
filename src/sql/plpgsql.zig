@@ -495,9 +495,10 @@ fn rowTypeOf(db: *Database, table: []const u8) EngineError!?*const Composite {
 
 /// A variable of a composite type is a record that has the columns of the type.
 fn knownAs(arena: Allocator, target: Target) Allocator.Error!Known {
-    const composite = target.modifier.composite;
-    if (target.column_type != .record or composite == null) return .{ .plain = target };
-    return .{ .record = try function_rows.columnsOfType(arena, composite.?) };
+    if (target.column_type != .record) return .{ .plain = target };
+    // A parameter with the type `record` has the columns of its argument.
+    const composite = target.modifier.composite orelse return .{ .record = null };
+    return .{ .record = try function_rows.columnsOfType(arena, composite) };
 }
 
 // ── Calls ────────────────────────────

@@ -244,6 +244,11 @@ pub const Target = struct {
             target.modifier.scale == TypeModifier.from_zero;
     }
 
+    /// Whether it is `record`, a row whose columns no type says.
+    pub fn isAnyRow(target: Target) bool {
+        return target.column_type == .record and target.modifier.composite == null;
+    }
+
     /// Whether it is a text of some kind, or an array of them.
     pub fn isText(target: Target) bool {
         const inner = if (target.column_type == .array) target.element() else target;

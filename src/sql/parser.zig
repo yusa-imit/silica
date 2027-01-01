@@ -5672,9 +5672,21 @@ pub const Parser = struct {
         };
         const name = if (has_name) try self.expectIdentifier() else "";
         const mode = first_mode orelse self.matchParameterMode() orelse .in;
-        const type_name = try self.parseParameterType() orelse
+        const takes_row = mode == .in or mode == .variadic;
+        const type_name = (if (takes_row) try self.matchAnyRow() else null) orelse
+            try self.parseParameterType() orelse
             return self.noType("expected data type for parameter");
         return .{ .name = name, .type = type_name, .mode = mode };
+    }
+
+    /// `record`, for a row of any type.
+    fn matchAnyRow(self: *Parser) Error!?ast.TypeName {
+        const before = self.pos;
+        const schema = try self.takeSchema();
+        const is_of_system = if (schema) |own| std.mem.eql(u8, own, own_schema) else true;
+        if (is_of_system and self.matchWord("record")) return .{ .data_type = .type_composite };
+        self.pos = before;
+        return null;
     }
 
     /// The type of a parameter or of a result. It has no limits, as in PostgreSQL: `VARCHAR(3)` is

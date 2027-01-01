@@ -143,15 +143,16 @@ pub const Parameter = struct {
     /// Empty if it has none.
     name: []const u8,
     type: cast.Target,
-    /// If the statement has `anyelement` or its like, and `type` is the one of an argument.
-    polymorphic: ?polymorphic.Kind = null,
+    /// If the statement has `anyelement`, `record` or their like, and `type` is the one of an
+    /// argument.
+    stated: ?cast.Target = null,
     mode: ast.ParameterMode = .in,
     /// Empty if a call has to give a value.
     default_sql: []const u8 = "",
 
     /// The type in the statement.
     pub fn declaredType(self: *const Parameter) cast.Target {
-        return if (self.polymorphic) |kind| kind.asTarget() else self.type;
+        return self.stated orelse self.type;
     }
 };
 
@@ -331,6 +332,7 @@ pub fn read(
             break :given .{
                 .element = try names.settled(types),
                 .compatible = try names.settled(types),
+                .rows = try names.rows(types),
             };
         } else null;
         if (given) |*own| polymorphic.apply(function, declared, own);
@@ -528,6 +530,13 @@ pub const Reader = struct {
     fn settled(self: *Reader, types: anytype) !?cast.Target {
         const own = try self.target(types);
         return if (own.column_type == .untyped) null else own;
+    }
+
+    /// The others of them.
+    fn rows(self: *Reader, types: anytype) ![]const cast.Target {
+        var all: std.ArrayList(cast.Target) = .empty;
+        while (self.rest.len > 0) try all.append(self.arena, try self.target(types));
+        return all.items;
     }
 
     /// The record of Silica 2.0.
