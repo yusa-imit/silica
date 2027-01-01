@@ -1563,6 +1563,8 @@ pub const CommentStmt = struct {
     owner: []const u8 = "",
     /// Those of a function, if the statement names them.
     parameters: ?[]const FunctionParam = null,
+    /// The types of a cast.
+    cast: ?CastPair = null,
     /// Null takes the comment away.
     text: ?[]const u8,
 
@@ -1585,6 +1587,44 @@ pub const CommentStmt = struct {
         trigger,
         policy,
         extension,
+        cast,
+    };
+};
+
+/// The types of a cast.
+pub const CastPair = struct { source: TypeName, target: TypeName };
+
+/// Where a cast is used without somebody asking for it. The letters are those of `pg_cast`.
+pub const CastContext = enum(u8) { explicit = 'e', assignment = 'a', implicit = 'i' };
+
+/// See `own_cast.zig`.
+pub const CastStmt = union(enum) {
+    create: Create,
+    drop: Drop,
+
+    pub const Create = struct { pair: CastPair, method: Method, context: CastContext };
+
+    pub const Method = union(enum) {
+        /// WITH FUNCTION
+        function: Function,
+        /// WITHOUT FUNCTION
+        binary,
+        /// WITH INOUT
+        text,
+    };
+
+    pub const Function = struct {
+        name: []const u8,
+        /// Null if the statement has none.
+        parameters: ?[]const FunctionParam,
+    };
+
+    pub const Drop = struct {
+        /// Null with IF EXISTS if one of the types is not there.
+        pair: ?CastPair,
+        missing_type: []const u8 = "",
+        is_cascade: bool = false,
+        if_exists: bool,
     };
 };
 
@@ -2407,6 +2447,8 @@ pub const Stmt = union(enum) {
     schema: SchemaStmt,
     /// CREATE, ALTER and DROP EXTENSION.
     extension: ExtensionStmt,
+    /// CREATE and DROP CAST.
+    cast: CastStmt,
     create_type: CreateTypeStmt,
     alter_type: AlterTypeStmt,
     drop_type: DropStmt,

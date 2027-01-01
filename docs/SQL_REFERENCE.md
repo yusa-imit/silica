@@ -498,6 +498,36 @@ Makes a type that has only some of the values of another one. `VALUE` is the val
 - `DROP DOMAIN` is an error as long as a column or another domain has the type, or an expression, a view or a
   function names it. `CASCADE` drops all of them, the columns with their values.
 
+### CREATE CAST
+
+```text
+CREATE CAST (type AS other_type) { WITH FUNCTION name[(type)] | WITH INOUT | WITHOUT FUNCTION }
+    [AS ASSIGNMENT | AS IMPLICIT];
+DROP CAST [IF EXISTS] (type AS other_type) [CASCADE | RESTRICT];
+```
+
+Says how a value of one type becomes one of another, where Silica has no way of its own. One of the types has to be
+yours:
+
+```sql
+CREATE TYPE size AS ENUM ('small', 'large');
+CREATE FUNCTION inches(size) RETURNS INTEGER LANGUAGE sql IMMUTABLE
+AS $$ SELECT CASE $1 WHEN 'small' THEN 10 ELSE 20 END $$;
+CREATE CAST (size AS INTEGER) WITH FUNCTION inches(size) AS ASSIGNMENT;
+
+SELECT 'large'::size::INTEGER;
+```
+
+- `WITH FUNCTION` calls a function with one argument. `WITH INOUT` reads the text of the value as the other type, and
+  `WITHOUT FUNCTION` is for types that are texts already.
+- Without the last words, only `CAST` and `::` use it. With `AS ASSIGNMENT` or `AS IMPLICIT`, INSERT, UPDATE and MERGE
+  do so too when the value goes to a column of the other type.
+- An implicit cast does not help to find a function or an operator, as it does in PostgreSQL. Such a statement is an
+  error.
+- A cast of a domain is kept, for `pg_dump` and for programs that read `pg_cast`, and not used, as in PostgreSQL.
+- `DROP CAST` is an error as long as a view or another expression in the catalog needs the cast. So is `DROP FUNCTION`
+  of its function. `CASCADE` drops them too.
+
 ### CREATE SCHEMA
 
 ```text
@@ -561,6 +591,7 @@ COMMENT ON COLUMN table_or_view_name.column_name IS { 'text' | NULL };
 COMMENT ON { FUNCTION | PROCEDURE | ROUTINE } name [(type, ...)] IS { 'text' | NULL };
 COMMENT ON { CONSTRAINT | TRIGGER | POLICY } name ON table_name IS { 'text' | NULL };
 COMMENT ON CONSTRAINT name ON DOMAIN domain_name IS { 'text' | NULL };
+COMMENT ON CAST (type AS other_type) IS { 'text' | NULL };
 ```
 
 The comment stays with the object when that gets another name, and goes with it. `.dump` writes it, and

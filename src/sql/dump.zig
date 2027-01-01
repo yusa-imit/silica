@@ -20,6 +20,7 @@ const sequence_text = @import("sequence_text.zig");
 const table_record = @import("table_record.zig");
 const text_style = @import("text_style.zig");
 const overload = @import("overload.zig");
+const own_cast = @import("own_cast.zig");
 const own_function = @import("own_function.zig");
 const partition_dump = @import("partition_dump.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -124,6 +125,7 @@ pub const Dump = struct {
                 };
                 for (try self.domains()) |domain| try self.writeLaterParts(domain);
             },
+            .cast => try self.writeCastsOfTexts(.of_types),
             .table => {
                 const arena = self.arena.allocator();
                 for (tables) |entry| try self.tables_left.put(arena, entry.name, {});
@@ -151,6 +153,7 @@ pub const Dump = struct {
                 for (try self.entries(.function)) |entry| {
                     try self.writeFunctionInOrder(entry.name);
                 }
+                try self.writeCastsOfTexts(.of_rows);
             },
             .permission => {
                 try privilege_dump.writeOwners(self);
@@ -727,8 +730,13 @@ pub const Dump = struct {
             .policy => "POLICY",
             .extension => "EXTENSION",
             .schema => "SCHEMA",
+            .cast => "CAST",
         }});
         switch (described.kind) {
+            .cast => {
+                const found = try own_cast.ofEntry(own, self.arena.allocator(), name);
+                try self.writeCastTypes(found orelse return error.InvalidSchemaData);
+            },
             .function => {
                 const function = try own.getFunction(name);
                 if (function.aggregate != null) {
@@ -1232,6 +1240,50 @@ pub const Dump = struct {
         try self.out.writeAll("\n");
         try self.writeFunctionStatement(name);
         try self.out.writeAll(";\n");
+        for (try own_cast.all(&self.db.catalog, self.arena.allocator())) |own| {
+            if (own.method != .function or !std.mem.eql(u8, own.function, name)) continue;
+            try self.writeOwnCast(own);
+        }
+    }
+
+    /// The casts without a function: those of types that are there from the start, or those of the
+    /// rows of tables and views.
+    fn writeCastsOfTexts(self: *Dump, which: enum { of_types, of_rows }) !void {
+        for (try own_cast.all(&self.db.catalog, self.arena.allocator())) |own| {
+            if (own.method == .function) continue;
+            const has_rows = for ([_]cast.Target{ own.source, own.target }) |target| {
+                const type_name = target.modifier.typeName();
+                const kind = try relation.kindOf(self.db, type_name) orelse continue;
+                if (kind != .@"composite type") break true;
+            } else false;
+            if (has_rows == (which == .of_rows)) try self.writeOwnCast(own);
+        }
+    }
+
+    fn writeOwnCast(self: *Dump, own: *const own_cast.Cast) !void {
+        try self.out.writeAll("\nCREATE CAST ");
+        try self.writeCastTypes(own);
+        switch (own.method) {
+            .binary => try self.out.writeAll(" WITHOUT FUNCTION"),
+            .text => try self.out.writeAll(" WITH INOUT"),
+            .function => {
+                try self.out.writeAll(" WITH FUNCTION ");
+                try self.writeFunctionName(own.function);
+            },
+        }
+        try self.out.writeAll(switch (own.context) {
+            .explicit => ";\n",
+            .assignment => " AS ASSIGNMENT;\n",
+            .implicit => " AS IMPLICIT;\n",
+        });
+    }
+
+    fn writeCastTypes(self: *Dump, own: *const own_cast.Cast) !void {
+        try self.out.writeAll("(");
+        try writeType(self.out, own.source);
+        try self.out.writeAll(" AS ");
+        try writeType(self.out, own.target);
+        try self.out.writeAll(")");
     }
 
     const Needed = enum { table, view };

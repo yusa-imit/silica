@@ -85,6 +85,7 @@ pub fn check(db: *Database, arena: Allocator, stmt: *const ast.Stmt) EngineError
         .alter_policy => |*alter| try own.ownsRelation(alter.change.table_name),
         .drop_policy => |*drop| try own.ownsTableOf(drop.table_name),
         .schema => |*change| try own.aboutSchema(change),
+        .cast => {}, // `own_cast.zig` looks who owns the types.
         .extension => |*change| try own.aboutExtension(change),
         .alter_owner => |*alter| try own.mayGiveAway(alter),
         .comment => |*comment| try own.mayComment(comment),
@@ -561,6 +562,7 @@ const Check = struct {
             .type, .domain => try self.ownsType(name),
             .domain_constraint => try self.ownsType(comment.owner),
             .extension => return access.notOwner(self.db, "extension", name),
+            .cast => {}, // `own_cast.commented` asks for the owner of its types.
         }
     }
 

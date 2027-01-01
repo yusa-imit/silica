@@ -23,8 +23,8 @@ fn isOwnType(comptime T: type) bool {
 /// queries inside expressions belong to it. With `setOperation`, it gets the set operations too,
 /// after the queries inside them. With `resultColumns`, it can give the whole list behind SELECT
 /// or RETURNING, or null to be asked about the expressions, and with `rowOfValues` each row behind
-/// VALUES. With `tableRef`, it has the last word on each table in FROM, and with `text` on each
-/// text.
+/// VALUES. With `tableRef`, it has the last word on each table in FROM, with `innerQuery` on each
+/// query inside something else, and with `text` on each text.
 pub fn map(
     arena: Allocator,
     mapper: anytype,
@@ -49,6 +49,9 @@ pub fn map(
                 }
                 if (T == *const ast.TableRef and @hasDecl(@TypeOf(mapper.*), "tableRef")) {
                     return mapper.tableRef(value, copy);
+                }
+                if (T == *const ast.SelectStmt and @hasDecl(@TypeOf(mapper.*), "innerQuery")) {
+                    return mapper.innerQuery(value, copy);
                 }
                 return copy;
             }

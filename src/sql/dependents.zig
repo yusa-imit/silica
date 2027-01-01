@@ -20,6 +20,7 @@ const hasInside = composite_mod.hasInside;
 const hasName = @import("foreign_key.zig").hasTable;
 const notice = @import("notice.zig");
 const overload = @import("overload.zig");
+const own_cast = @import("own_cast.zig");
 const plpgsql = @import("plpgsql.zig");
 const relation = @import("relation.zig");
 const rewrite = @import("rewrite.zig");
@@ -167,6 +168,8 @@ pub const Dependents = struct {
     /// The functions that the DROP names. None of them keeps another one.
     functions: []const []const u8 = &.{},
     texts: std.ArrayList(stored_text.Owner) = .empty,
+    /// The names of the entries of casts, see `own_cast.zig`.
+    casts: std.ArrayList([]const u8) = .empty,
     reasons: std.ArrayList([]const u8) = .empty,
 
     pub const Field = struct { of: []const u8, name: []const u8 };
@@ -207,6 +210,60 @@ pub const Dependents = struct {
             }
             if (text.owner.domainName()) |own| if (hasName(self.types.items, own)) continue;
             try self.addTypedText(text.owner, name);
+        }
+        for (try own_cast.usersOf(self.db, gpa, .{ .type = name })) |own| {
+            const shown = try std.fmt.allocPrint(gpa, "{f}", .{schema.shown(name)});
+            try self.addCast(own, "type", shown);
+        }
+    }
+
+    fn addCast(
+        self: *Dependents,
+        own: *const own_cast.Cast,
+        comptime kind: []const u8,
+        needed: []const u8,
+    ) EngineError!void {
+        const gpa = self.arena.allocator();
+        const entry = try own_cast.entryName(gpa, own.source, own.target);
+        if (hasName(self.casts.items, entry)) return;
+        try self.casts.append(gpa, entry);
+        const reason = "{f} depends on " ++ kind ++ " {s}";
+        try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ own, needed }));
+        try self.addTextsWith(own);
+    }
+
+    /// The texts with a value that the cast changes. Only the types tell which ones do.
+    pub fn addTextsWith(self: *Dependents, own: *const own_cast.Cast) EngineError!void {
+        const gpa = self.arena.allocator();
+        const entry = try own_cast.entryName(gpa, own.source, own.target);
+        for (try allTexts(self.db, gpa)) |*text| {
+            if (text.owner == .function and !text.is_expression) continue;
+            const is_known = for (self.texts.items) |known| {
+                if (std.meta.eql(known, text.owner)) break true;
+            } else false;
+            if (is_known) continue;
+            const parsed = try stored_text.parse(&self.db.catalog, self.arena, text) orelse
+                continue;
+            var uses: typing.Uses = .{};
+            var source = self.db.typeSource();
+            source.uses = &uses;
+            try read(self.db, self.arena, text, &parsed, source);
+            const has_it = for (uses.casts.items) |used| {
+                const name = try own_cast.entryName(gpa, used.source, used.target);
+                if (std.mem.eql(u8, name, entry)) break true;
+            } else false;
+            if (!has_it) continue;
+            try self.texts.append(gpa, text.owner);
+            const reason = "{f} depends on {f}";
+            try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, .{ text.owner, own }));
+        }
+    }
+
+    /// The casts that call a function. `sign` is the function as PostgreSQL shows it.
+    pub fn addCastsOf(self: *Dependents, name: []const u8, sign: []const u8) EngineError!void {
+        const gpa = self.arena.allocator();
+        for (try own_cast.usersOf(self.db, gpa, .{ .function = name })) |own| {
+            try self.addCast(own, "function", sign);
         }
     }
 
@@ -287,6 +344,7 @@ pub const Dependents = struct {
         const args = .{ shown, schema.shown(name) };
         try self.reasons.append(gpa, try std.fmt.allocPrint(gpa, reason, args));
         try self.addCallsOf(owner.function, sign);
+        try self.addCastsOf(owner.function, sign);
     }
 
     /// A domain that needs the type with the name.
@@ -593,6 +651,9 @@ pub const Dependents = struct {
         for (try relation.viewsOf(db, self.arena)) |*view| {
             if (try self.canRead(view.name)) try working.append(gpa, view.name);
         }
+
+        for (self.casts.items) |name| own_cast.forget(&db.catalog, name) catch |err|
+            return Database.catalogError(err);
 
         var gone: std.ArrayList([]const u8) = .empty;
         for (self.texts.items) |owner| switch (owner) {

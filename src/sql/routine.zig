@@ -26,6 +26,7 @@ const plpgsql = @import("plpgsql.zig");
 const overload = @import("overload.zig");
 const object_names = @import("object_names.zig");
 const own_aggregate = @import("own_aggregate.zig");
+const own_cast = @import("own_cast.zig");
 const own_function = @import("own_function.zig");
 const own_setting = @import("own_setting.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -205,11 +206,12 @@ fn checkBody(
     }
 }
 
-/// The functions that take or give values of a type, which the rows of a table are too, while the
-/// type gets another name. As in PostgreSQL, their bodies keep the old one.
+/// The functions that take or give values of a type, which the rows of a table are too, and its
+/// casts, while the type gets another name. As in PostgreSQL, their bodies keep the old one.
 pub const Renaming = struct {
     db: *Database,
     functions: []StoredFunction,
+    casts: own_cast.Renaming,
     old_name: []const u8,
 
     /// Reads them. The new name does not have to be there yet.
@@ -243,7 +245,12 @@ pub const Renaming = struct {
             own.declared = declared;
             try functions.append(gpa, own);
         }
-        return .{ .db = db, .functions = functions.items, .old_name = old_name };
+        return .{
+            .db = db,
+            .functions = functions.items,
+            .casts = try .of(db, gpa, old_name),
+            .old_name = old_name,
+        };
     }
 
     fn hasType(function: *const StoredFunction, name: []const u8) bool {
@@ -262,10 +269,11 @@ pub const Renaming = struct {
 
     /// Stores them, once the type has its new name.
     pub fn finish(self: *const Renaming, new_name: []const u8) EngineError!void {
-        if (self.functions.len == 0) return;
+        if (self.functions.len == 0 and self.casts.casts.len == 0) return;
         const own = &self.db.catalog;
         var renamed: TypeModifier = .{};
         own.addOwnType(&renamed, new_name) catch |err| return Database.catalogError(err);
+        try self.casts.finish(&renamed);
         for (self.functions) |*function| {
             for (@constCast(function.declared)) |*parameter| { // From `of`.
                 self.rename(&parameter.type.modifier, &renamed);
@@ -424,6 +432,7 @@ fn addUses(
     sign: []const u8,
 ) EngineError!void {
     const name = overload.nameOf(function.name);
+    try others.addCastsOf(function.name, sign);
     // A trigger calls the one that takes nothing.
     if (function.parameters.len == 0) {
         const triggers = db.catalog.listTriggers(arena) catch |err|

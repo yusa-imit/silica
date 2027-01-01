@@ -1012,3 +1012,15 @@ test "a new table from a query whose WITH changes tables" {
 test "IN for a few rows, and the values that EXISTS wants" {
     try expectAnswers("probed_query");
 }
+
+test "a cast of a user changes values as in PostgreSQL" {
+    try expectAnswers("own_cast");
+}
+
+test "a cast of a user with a function works wherever a value gets its type" {
+    try expectAnswers("own_cast_use");
+}
+
+test "the query of an INSERT knows nothing of the cast of a user behind it" {
+    try expectAnswers("own_cast_insert");
+}

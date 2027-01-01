@@ -295,7 +295,7 @@ fn writeAggregate(
     }
 }
 
-fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
+pub fn writeText(out: *Writer, text: []const u8) Writer.Error!void {
     // The parser takes no text that is longer.
     try out.writeInt(u32, @intCast(text.len), .little);
     try out.writeAll(text);
@@ -423,7 +423,8 @@ fn setParameters(arena: Allocator, function: *StoredFunction) Allocator.Error!vo
     function.outputs = outputs.items;
 }
 
-const Reader = struct {
+/// For `own_cast.zig` too.
+pub const Reader = struct {
     arena: Allocator,
     rest: []const u8,
 
@@ -511,11 +512,11 @@ const Reader = struct {
         };
     }
 
-    fn oneOf(self: *Reader, comptime Kind: type) Error!Kind {
+    pub fn oneOf(self: *Reader, comptime Kind: type) Error!Kind {
         return std.enums.fromInt(Kind, try self.number(u8)) orelse error.InvalidSchemaData;
     }
 
-    fn target(self: *Reader, types: anytype) !cast.Target {
+    pub fn target(self: *Reader, types: anytype) !cast.Target {
         const column_type = try self.oneOf(catalog.ColumnType);
         var modifier: TypeModifier = try .fromBytes(self.rest);
         self.rest = self.rest[TypeModifier.size..];
@@ -583,7 +584,7 @@ const Reader = struct {
         return std.mem.readInt(T, self.rest[0..@sizeOf(T)], .little);
     }
 
-    fn text(self: *Reader, comptime Length: type) Error![]const u8 {
+    pub fn text(self: *Reader, comptime Length: type) Error![]const u8 {
         const len = try self.number(Length);
         if (self.rest.len < len) return error.InvalidSchemaData;
         defer self.rest = self.rest[len..];

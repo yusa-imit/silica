@@ -1428,6 +1428,8 @@ pub const Catalog = struct {
             policy = 'p',
             extension = 'e',
             schema = 's',
+            /// The name is the one of its entry, see `own_cast.zig`.
+            cast = 'a',
         };
 
         /// Where the text stands among the comments. No name has a zero byte.
@@ -1450,7 +1452,8 @@ pub const Catalog = struct {
                 .function => .function,
                 .type => .type,
                 .schema => .schema,
-                .constraint, .domain_check, .trigger, .policy, .extension => return null,
+                .constraint, .domain_check, .trigger, .policy => return null,
+                .extension, .cast => return null,
             };
             return .{ .kind = kind, .name = self.name };
         }
@@ -1769,6 +1772,8 @@ pub const Catalog = struct {
         setting,
         sequence,
         function,
+        /// See `own_cast.zig`.
+        cast,
         table,
         /// The table that an index belongs to, see `index_names.zig`.
         index,
@@ -1805,6 +1810,7 @@ pub const Catalog = struct {
                 .setting => "setting:",
                 .sequence => "sequence:",
                 .function => "func:",
+                .cast => "cast:",
                 .table => "",
                 .index => "index:",
                 .column_default => "default:",

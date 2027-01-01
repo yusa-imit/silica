@@ -40,6 +40,7 @@ const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
 const own_aggregate = @import("own_aggregate.zig");
+const own_cast = @import("own_cast.zig");
 const own_function = @import("own_function.zig");
 const spread_function = @import("spread_function.zig");
 const polymorphic = @import("polymorphic.zig");
@@ -2784,6 +2785,7 @@ pub const Parser = struct {
         if (self.matchWord("aggregate")) {
             return .{ .create_function = try own_aggregate.parse(self, false) };
         }
+        if (self.match(.kw_cast)) return .{ .cast = try own_cast.parseCreate(self) };
         if (self.match(.kw_unique)) {
             return .{ .create_index = try self.parseCreateIndex(true) };
         }
@@ -4214,6 +4216,7 @@ pub const Parser = struct {
         if (self.matchWord("procedure")) return self.parseDropFunction(.procedure);
         if (self.matchWord("aggregate")) return self.parseDropFunction(.aggregate);
         if (self.matchWord("routine")) return self.parseDropFunction(.routine);
+        if (self.match(.kw_cast)) return .{ .cast = try own_cast.parseDrop(self) };
         if (self.check(.kw_trigger)) return .{ .drop_trigger = try self.parseDropTrigger() };
         if (role.matchKind(self) != null) return .{ .drop_role = try role.parseDrop(self) };
         if (self.matchWords(&.{ "owned", "by" })) {
@@ -4293,7 +4296,7 @@ pub const Parser = struct {
     const Named = struct { name: []const u8, token: Token, is_only: bool };
 
     /// `CASCADE` or `RESTRICT`, which is the same as nothing.
-    fn matchCascade(self: *Parser) bool {
+    pub fn matchCascade(self: *Parser) bool {
         if (self.match(.kw_cascade)) return true;
         _ = self.match(.kw_restrict);
         return false;
@@ -4568,6 +4571,7 @@ pub const Parser = struct {
             },
             .type, .domain => comment.name = try self.expectName(.type),
             .extension, .schema => comment.name = try self.expectIdentifier(),
+            .cast => comment.cast = try own_cast.parsePair(self, false),
             .constraint, .trigger, .policy, .domain_constraint => {
                 comment.name = try self.expectIdentifier();
                 _ = try self.expect(.kw_on);
