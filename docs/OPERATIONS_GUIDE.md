@@ -404,6 +404,7 @@ FROM pg_stat_database;
 | View | Columns |
 |---|---|
 | `pg_stat_user_tables` | Reads of the whole table (`seq_scan`, `seq_tup_read`) and through its indexes (`idx_scan`, `idx_tup_fetch`), changed rows (`n_tup_ins`, `n_tup_upd`, `n_tup_del`), and how many there are (`n_live_tup`) |
+| `pg_stat_xact_user_tables` | The same numbers for what the transaction of the session has done until now |
 | `pg_stat_user_indexes` | How often an index was used (`idx_scan`), the entries found (`idx_tup_read`) and the rows read for them (`idx_tup_fetch`) |
 | `pg_stat_database` | Transactions (`xact_commit`, `xact_rollback`), rows, pages (`blks_hit` from the cache, `blks_read` from the file), and how long sessions were there and had something to do |
 | `pg_stat_bgwriter` | How often the log was written back into the file (`checkpoints_req`), and how many pages (`buffers_checkpoint`) |
@@ -413,7 +414,8 @@ What to know:
 
 - The numbers begin at 0 when the server starts, so judge an index after some days, and after the last of the month if
   a report runs then. `stats_reset` in `pg_stat_database` says since when they count, and `SELECT pg_stat_reset()`
-  begins them again.
+  begins them again. `pg_stat_archiver` and `pg_stat_bgwriter` have a `stats_reset` of their own, for
+  `SELECT pg_stat_reset_shared('archiver')` and `SELECT pg_stat_reset_shared('bgwriter')`.
 - A transaction adds its numbers when it ends, also if it is taken back.
 - Each of [three servers](THREE_SERVERS.md) counts what it does itself. An index that only the queries on another
   server use has 0 on this one.

@@ -3051,6 +3051,7 @@ the session that is changing something, and fails in a transaction that is READ 
 | `pg_is_in_recovery()` | Whether another one of [three servers](THREE_SERVERS.md) takes the changes | `pg_is_in_recovery()` → FALSE |
 | `pg_postmaster_start_time()` | When the database was opened | `pg_postmaster_start_time()` → 2027-01-31 09:00:00+00 |
 | `pg_stat_reset()` | Begins the numbers of [the statistics](OPERATIONS_GUIDE.md#4-what-is-used) again, only for a superuser | `pg_stat_reset()` |
+| `pg_stat_reset_shared(what)` | The same for `'archiver'` or `'bgwriter'` | `pg_stat_reset_shared('archiver')` |
 | `pg_backend_pid()` | The number of the session, as in `pg_locks`, for [stopping its statement](#stopping-a-statement) | `pg_backend_pid()` → 3 |
 | `txid_current()` | Current transaction ID | `txid_current()` → 42 |
 | `pg_table_size(table)` | The bytes of a table, without its indexes | `pg_table_size('users')` → 4096 |
@@ -4377,7 +4378,8 @@ sees its own changes there.
 | `pg_cursors` | The [cursors](#cursors) of the session |
 | `pg_stat_activity` | What each session does, see the [Operations Guide](OPERATIONS_GUIDE.md#1-connection-monitoring-pg_stat_activity) |
 | `pg_stats` | What [ANALYZE](#vacuum-analyze-cluster-and-checkpoint) has found out |
-| `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_archiver`, `pg_stat_bgwriter` | What statements have read and changed, see the [Operations Guide](OPERATIONS_GUIDE.md#4-what-is-used) |
+| `pg_file_settings` | The lines of [`silica.conf`](CONFIGURATION.md#the-file-silicaconf), for a superuser |
+| `pg_stat_user_tables`, `pg_stat_xact_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_archiver`, `pg_stat_bgwriter` | What statements have read and changed, see the [Operations Guide](OPERATIONS_GUIDE.md#4-what-is-used) |
 | `pg_stat_replication`, `pg_stat_wal_receiver` | The servers of a group, see [Three Servers](THREE_SERVERS.md#watching-the-servers) |
 | `pg_locks` | Who changes something and who waits for that, and the [advisory locks](#advisory-locks) |
 
@@ -4430,6 +4432,7 @@ before shows its number then.
 | `pg_table_is_visible(oid)`, `pg_type_is_visible(oid)`, `pg_function_is_visible(oid)` | Whether the search path finds something without its schema |
 | `to_regclass('app.users')`, `to_regtype('app.mood')` | The number of something, or NULL if it is not there |
 | `pg_table_size(table)`, `pg_indexes_size(table)`, `pg_total_relation_size(table)`, `pg_size_pretty(bytes)` | How large something is in the file |
+| `pg_tablespace_size(name)`, `pg_relation_filepath(table)` | How large the whole file is, and its name |
 | `pg_input_is_valid('2024-02-30', 'date')` | Whether a type takes a text, without an error if not |
 | `pg_input_error_info(text, type)`, in FROM | The `message`, `detail`, `hint` and `sql_error_code` of that error, or NULLs |
 | `SYSTEM_USER` | How the client has shown who it is, such as `scram-sha-256:ann`. NULL if nobody has asked |

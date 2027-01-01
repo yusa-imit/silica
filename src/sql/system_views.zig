@@ -104,6 +104,11 @@ const table_statistics =
     \\autoanalyze_count
 ;
 
+const transaction_statistics =
+    \\relid, schemaname, relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins,
+    \\n_tup_upd, n_tup_del, n_tup_hot_upd, n_tup_newpage_upd
+;
+
 const users =
     \\WHERE schemaname NOT IN ('pg_catalog', 'information_schema') AND schemaname !~ '^pg_toast'
 ;
@@ -214,6 +219,8 @@ const own = [_]View.Entry{
     View.part("pg_statio", "sys_indexes", index_pages),
     View.part("pg_stat", "user_tables", table_statistics),
     View.part("pg_stat", "sys_tables", table_statistics),
+    View.part("pg_stat_xact", "user_tables", transaction_statistics),
+    View.part("pg_stat_xact", "sys_tables", transaction_statistics),
     View.part("pg_stat", "user_indexes", index_statistics),
     View.part("pg_stat", "sys_indexes", index_statistics),
     View.of("pg_stat_database_conflicts",
@@ -258,6 +265,9 @@ const own = [_]View.Entry{
         \\rule_number int4, file_name text, line_number int4, type text, database text[],
         \\user_name text[], address text, netmask text, auth_method text, options text[],
         \\error text
+    ),
+    View.empty("pg_publication_tables",
+        \\pubname name, schemaname name, tablename name, attnames name[], rowfilter text
     ),
     View.empty("pg_replication_slots",
         \\slot_name name, plugin name, slot_type text, datoid oid, database name, temporary bool,

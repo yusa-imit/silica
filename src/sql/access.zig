@@ -387,7 +387,8 @@ pub fn enterFunction(db: *Database, function: *const StoredFunction) EngineError
     return outer;
 }
 
-/// Everybody can read a table of the system, but for the one with the passwords.
+/// Everybody can read a table of the system, but for the ones with the passwords and with what is
+/// in a file of the server.
 fn checkSystem(db: *Database, table: []const u8) EngineError!void {
     const name = schema.ownName(table);
     if (std.mem.eql(u8, name, "pg_authid")) {
@@ -395,6 +396,9 @@ fn checkSystem(db: *Database, table: []const u8) EngineError!void {
     }
     if (std.mem.eql(u8, name, "pg_shadow")) {
         return refuse(db, table, "permission denied for view pg_shadow", .{});
+    }
+    if (std.mem.eql(u8, name, "pg_file_settings")) {
+        return refuse(db, table, "permission denied for view pg_file_settings", .{});
     }
 }
 

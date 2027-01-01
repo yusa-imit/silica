@@ -110,6 +110,7 @@ pub const Rows = struct {
             .pg_authid => try self.addRoles(.pg_authid),
             .pg_roles => try self.addRoles(.pg_roles),
             .pg_sequence => try self.addSequences(),
+            .pg_file_settings => try self.addFileLines(),
             .pg_settings => try self.addSettings(),
             .pg_stat_activity => try self.addSessions(),
             .pg_stat_all_indexes => try usage_rows.addIndexes(self),
@@ -119,10 +120,12 @@ pub const Rows = struct {
             .pg_stat_database => try usage_rows.addDatabase(self),
             .pg_stat_replication => try replication_rows.addFollowers(self),
             .pg_stat_wal_receiver => try replication_rows.addReceiver(self),
+            .pg_stat_xact_all_tables => try usage_rows.addTablesOfTransaction(self),
             .pg_stats => try self.addColumnStatistics(),
             .pg_timezone_abbrevs, .pg_timezone_names => try self.addTimeZones(id),
             .pg_tablespace => {
-                for ([_][]const u8{ "pg_default", "pg_global" }, 1663..) |name, number| {
+                const names = [_][]const u8{ "pg_default", "pg_global" };
+                for (names, system_catalog.first_tablespace..) |name, number| {
                     try self.add(.pg_tablespace, .{
                         .oid = number,
                         .spcname = name,
@@ -1988,7 +1991,7 @@ pub const Rows = struct {
             .datlocprovider = "c",
             .datallowconn = true,
             .datconnlimit = -1,
-            .dattablespace = 1663,
+            .dattablespace = system_catalog.first_tablespace,
             .datcollate = "C",
             .datctype = "C",
             .datacl = try self.privilegesOf(.database, "", system_catalog.own_name),
@@ -2241,20 +2244,51 @@ pub const Rows = struct {
         };
     }
 
-    fn addSettings(self: *Rows) !void {
-        for ([_][]const Definition{ &settings.all, &settings.of_transaction }) |definitions| {
-            for (definitions) |*definition| self.addSetting(definition) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => unreachable, // SAFETY: SHOW prints only what the settings take.
-            };
+    /// The lines of `silica.conf` as they were when the session began.
+    fn addFileLines(self: *Rows) !void {
+        const lines = self.snapshot.db.config.file_lines.items;
+        for (lines, 1..) |*line, number| {
+            // The last one of a name counts.
+            const is_last = for (lines[number..]) |*other| {
+                if (other.problem == null and std.ascii.eqlIgnoreCase(other.name, line.name)) {
+                    break false;
+                }
+            } else true;
+            try self.add(.pg_file_settings, .{
+                .sourcefile = line.path,
+                .sourceline = line.number,
+                .seqno = number,
+                .name = if (line.problem == .syntax) null else @as(?[]const u8, line.name),
+                .setting = if (line.problem == .syntax) null else @as(?[]const u8, line.value),
+                .applied = line.problem == null and is_last,
+                .@"error" = if (line.problem) |problem| problem.text() else null,
+            });
         }
     }
 
-    fn addSetting(self: *Rows, definition: *const Definition) !void {
+    fn addSettings(self: *Rows) !void {
+        const db = self.snapshot.db;
+        const asker = try access.Asker.ofRole(db, db.catalog.user.current);
+        // Where the files of the server are is for superusers.
+        const has_files = asker == null;
+        for ([_][]const Definition{ &settings.all, &settings.of_transaction }) |definitions| {
+            for (definitions) |*definition| {
+                self.addSetting(definition, has_files) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => unreachable, // SAFETY: SHOW prints only what the settings take.
+                };
+            }
+        }
+    }
+
+    fn addSetting(self: *Rows, definition: *const Definition, has_files: bool) !void {
         const db = self.snapshot.db;
         const value = db.settingValue(definition.name) orelse return;
         const initial = if (db.config.find(definition.name)) |setting| setting.initial else value;
         const shown: SettingShown = try .of(self.arena, definition, value, initial);
+        const is_initial = std.mem.eql(u8, value, initial);
+        const line = if (is_initial) db.config.lineOf(definition.name) else null;
+        const shown_line = if (has_files) line else null;
         try self.add(.pg_settings, .{
             .name = definition.name,
             .setting = shown.setting,
@@ -2263,12 +2297,14 @@ pub const Rows = struct {
             .short_desc = definition.description,
             .context = shown.context,
             .vartype = shown.vartype,
-            .source = shown.source,
+            .source = if (line != null) "configuration file" else shown.source,
             .min_val = shown.min_val,
             .max_val = shown.max_val,
             .enumvals = shown.enumvals,
             .boot_val = shown.boot_val,
             .reset_val = shown.reset_val,
+            .sourcefile = if (shown_line) |own| own.path else null,
+            .sourceline = if (shown_line) |own| own.number else null,
             .pending_restart = false,
         });
     }

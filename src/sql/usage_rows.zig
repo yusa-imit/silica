@@ -14,6 +14,7 @@ const EvalError = @import("executor.zig").EvalError;
 const Relation = @import("system_catalog.zig").Relation;
 const Rows = @import("system_rows.zig").Rows;
 const system_catalog = @import("system_catalog.zig");
+const Snapshot = system_catalog.Snapshot;
 const system_function = @import("system_function.zig");
 const TableInfo = @import("catalog.zig").TableInfo;
 const Value = @import("executor.zig").Value;
@@ -73,6 +74,38 @@ fn addTable(rows: *Rows, relation: *const Relation, table: *const TableInfo) !vo
         .analyze_count = counts.analyzed,
         .autoanalyze_count = 0,
     });
+}
+
+/// What the transaction of the session has done until now.
+pub fn addTablesOfTransaction(rows: *Rows) !void {
+    const session = rows.snapshot.db.usage;
+    for (rows.snapshot.relations.values()) |*relation| {
+        if (relation.kind != .table) continue;
+        const table = relation.kind.table;
+        const root = table.data_root_page_id;
+        const counts: Counts = if (root == 0) .{} else session.soFar(root);
+        var of_indexes: Counts = .{};
+        for (table.indexes) |*index| if (index.root_page_id != 0) {
+            const own = session.soFar(index.root_page_id);
+            of_indexes.searches += own.searches;
+            of_indexes.fetched += own.fetched;
+        };
+        const has_indexes = table.indexes.len > 0;
+        try rows.add(.pg_stat_xact_all_tables, .{
+            .relid = relation.number,
+            .schemaname = rows.snapshot.schemas.get(relation.schema).?,
+            .relname = relation.own,
+            .seq_scan = counts.scans,
+            .seq_tup_read = counts.scanned,
+            .idx_scan = if (has_indexes) of_indexes.searches else null,
+            .idx_tup_fetch = if (has_indexes) of_indexes.fetched + counts.fetched else null,
+            .n_tup_ins = counts.inserted,
+            .n_tup_upd = counts.updated,
+            .n_tup_del = counts.deleted,
+            .n_tup_hot_upd = 0,
+            .n_tup_newpage_upd = 0,
+        });
+    }
 }
 
 pub fn addIndexes(rows: *Rows) !void {
@@ -159,7 +192,7 @@ pub fn addArchive(rows: *Rows) !void {
         .failed_count = archive.failure_count,
         .last_failed_wal = try placeText(rows, archive.failed_lsn),
         .last_failed_time = momentOf(archive.failed_at),
-        .stats_reset = momentOf(db.storage.usage.opened_at),
+        .stats_reset = momentOf(archive.began_at orelse db.storage.usage.opened_at),
     });
 }
 
@@ -173,18 +206,29 @@ fn placeText(rows: *Rows, lsn: ?u64) !?[]const u8 {
 /// What PostgreSQL calls a checkpoint is the work of a commit here.
 pub fn addWriter(rows: *Rows) !void {
     const db = rows.snapshot.db;
-    const pages = db.storage.store.watch(db.io);
+    const writer = writerOf(db);
+    const known = db.storage.usage.read(db.io);
+    const before = &known.writer_before;
     try rows.add(.pg_stat_bgwriter, .{
         .checkpoints_timed = 0,
-        .checkpoints_req = pages.write_backs,
-        .buffers_checkpoint = pages.pages_written_back,
+        .checkpoints_req = writer.times -| before.times,
+        .buffers_checkpoint = writer.pages -| before.pages,
         .buffers_clean = 0,
         .maxwritten_clean = 0,
         .buffers_backend = 0,
         .buffers_backend_fsync = 0,
-        .buffers_alloc = pages.cache_misses,
-        .stats_reset = momentOf(db.storage.usage.opened_at),
+        .buffers_alloc = writer.read -| before.read,
+        .stats_reset = momentOf(known.writer_began_at orelse db.storage.usage.opened_at),
     });
+}
+
+fn writerOf(db: *Database) usage.Usage.Writer {
+    const pages = db.storage.store.watch(db.io);
+    return .{
+        .times = pages.write_backs,
+        .pages = pages.pages_written_back,
+        .read = pages.cache_misses,
+    };
 }
 
 fn momentOf(micros: ?i64) Value {
@@ -209,13 +253,83 @@ pub fn sessionCount(db: *Database, arena: Allocator, _: []const Value) EvalError
 
 /// `pg_stat_reset()`
 pub fn reset(db: *Database, _: Allocator, _: []const Value) EvalError!Value {
-    const asker = access.Asker.ofRole(db, db.chosen_user) catch |err|
-        return system_function.evalError(db, err);
-    if (asker != null) {
-        const text = "permission denied for function pg_stat_reset";
-        return system_function.evalError(db, db.refuse("42501", "", text, .{}));
-    }
+    try checkReset(db, "pg_stat_reset");
     const pages = db.storage.store.watch(db.io);
     db.storage.usage.reset(db.io, .{ .hits = pages.cache_hits, .misses = pages.cache_misses });
     return .{ .text = "" };
+}
+
+/// What `pg_stat_reset_shared` can begin again. Nobody counts anything for some of them.
+const Shared = enum { archiver, bgwriter, io, recovery_prefetch, wal };
+
+/// `pg_stat_reset_shared(target)`
+pub fn resetShared(db: *Database, _: Allocator, arguments: []const Value) EvalError!Value {
+    try checkReset(db, "pg_stat_reset_shared");
+    const target = std.meta.stringToEnum(Shared, arguments[0].text) orelse {
+        const text = "unrecognized reset target: \"{s}\"";
+        const failed = db.refuse("22023", "", text, .{arguments[0].text});
+        db.detail.suggest("Target must be \"archiver\", \"bgwriter\", \"io\", " ++
+            "\"recovery_prefetch\", or \"wal\".", .{});
+        return system_function.evalError(db, failed);
+    };
+    switch (target) {
+        .archiver => db.storage.usage.resetArchive(db.io),
+        .bgwriter => db.storage.usage.resetWriter(db.io, writerOf(db)),
+        .io, .recovery_prefetch, .wal => {},
+    }
+    return .{ .text = "" };
+}
+
+fn checkReset(db: *Database, comptime name: []const u8) EvalError!void {
+    const asker = access.Asker.ofRole(db, db.chosen_user) catch |err|
+        return system_function.evalError(db, err);
+    if (asker == null) return;
+    const text = "permission denied for function " ++ name;
+    return system_function.evalError(db, db.refuse("42501", "", text, .{}));
+}
+
+/// `pg_tablespace_size(tablespace)`, by name or number. Everything is in one file.
+pub fn tablespaceSize(db: *Database, _: Allocator, arguments: []const Value) EvalError!Value {
+    const names = [_][]const u8{ "pg_default", "pg_global" };
+    const place = switch (arguments[0]) {
+        .integer => |number| for (0..names.len) |i| {
+            if (number == system_catalog.first_tablespace + i) break i;
+        } else return .null_value,
+        .text => |name| for (names, 0..) |own, i| {
+            if (std.mem.eql(u8, own, name)) break i;
+        } else {
+            const text = "tablespace \"{s}\" does not exist";
+            return system_function.evalError(db, db.refuse("42704", "", text, .{name}));
+        },
+        else => return error.TypeError,
+    };
+    if (place > 0) return .{ .integer = 0 };
+    const page_size: i64 = db.pages.filePageSize();
+    return .{ .integer = page_size * @as(i64, @intCast(db.pages.pageCount())) };
+}
+
+/// `pg_relation_filenode(relation)`. Null for what has no rows of its own.
+pub fn fileNumber(db: *Database, arena: Allocator, arguments: []const Value) EvalError!Value {
+    return if (try hasPages(db, arena, arguments[0])) arguments[0] else .null_value;
+}
+
+/// `pg_relation_filepath(relation)`: the file of the database, which has all of them.
+pub fn filePath(db: *Database, arena: Allocator, arguments: []const Value) EvalError!Value {
+    if (!try hasPages(db, arena, arguments[0])) return .null_value;
+    const path = db.storage.path;
+    return if (path.len == 0) .null_value else .{ .text = std.fs.path.basename(path) };
+}
+
+fn hasPages(db: *Database, _: Allocator, number: Value) EvalError!bool {
+    const snapshot = Snapshot.open(db) catch |err| return system_function.evalError(db, err);
+    defer snapshot.release();
+    const wanted = std.math.cast(u32, number.integer) orelse return false;
+    const relation = snapshot.relations.getPtr(wanted) orelse return false;
+    return switch (relation.kind) {
+        .table => |table| table.data_root_page_id != 0,
+        .index => |*index| index.info.root_page_id != 0,
+        .sequence => true,
+        .system => |table| !table.isView(),
+        .view, .composite, .system_view => false,
+    };
 }
