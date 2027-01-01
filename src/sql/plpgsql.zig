@@ -2348,7 +2348,7 @@ const Run = struct {
     fn givesRows(stmt: *const ast.Stmt) bool {
         return switch (stmt.*) {
             .select, .explain, .show => true,
-            inline .insert, .update, .delete => |*change| change.returning != null,
+            .insert, .update, .delete, .merge => stmt.returning() != null,
             else => false,
         };
     }

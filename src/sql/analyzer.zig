@@ -20,6 +20,7 @@ const catalog_mod = @import("catalog.zig");
 const executor = @import("executor.zig");
 const function_mod = @import("function.zig");
 const hidden_column = @import("hidden_column.zig");
+const merge_returning = @import("merge_returning.zig");
 const json_fields = @import("json_fields.zig");
 const own_function = @import("own_function.zig");
 const planner = @import("planner.zig");
@@ -285,6 +286,8 @@ pub const Analyzer = struct {
     needs_types: bool = false,
     /// Whether the name of a table can stand for a row of it.
     has_rows: bool = true,
+    /// Whether `merge_action()` can stand here, in RETURNING of a MERGE or in a query there.
+    returns_merged: bool = false,
     /// The tables of all open scopes, the innermost last.
     scope_tables: std.ArrayListUnmanaged(ScopeTable),
     /// The open scopes, the innermost last. There is always one.
@@ -1745,6 +1748,11 @@ pub const Analyzer = struct {
                 },
             }
         }
+        self.scope_tables.shrinkRetainingCapacity(self.scopes[self.scopes_len - 1].start);
+        self.scope_tables.appendSliceAssumeCapacity(tables);
+        self.returns_merged = true;
+        defer self.returns_merged = false;
+        self.analyzeReturning(stmt.returning);
     }
 
     fn analyzeCreateTable(self: *Analyzer, stmt: *const ast.CreateTableStmt) void {
@@ -1996,7 +2004,7 @@ pub const Analyzer = struct {
         self.addCte(cte, columns);
     }
 
-    /// An INSERT, an UPDATE or a DELETE inside WITH. Returns what its RETURNING gives.
+    /// A statement inside WITH that changes a table. Returns what its RETURNING gives.
     fn analyzeChange(self: *Analyzer, change: *const ast.Stmt) []const ColumnInfo {
         const ctes_len = self.ctes.items.len;
         defer self.ctes.shrinkRetainingCapacity(ctes_len);
@@ -2004,6 +2012,7 @@ pub const Analyzer = struct {
             .insert => |*insert| self.analyzeInsert(insert),
             .update => |*update| self.analyzeUpdate(update),
             .delete => |*delete| self.analyzeDelete(delete),
+            .merge => |*merge| self.analyzeMerge(merge),
             else => unreachable, // SAFETY: the parser lets no other statement in.
         }
         return self.outputColumns(change.returning() orelse return &.{});
@@ -2222,6 +2231,10 @@ pub const Analyzer = struct {
                 }
             },
             .function_call => |f| {
+                if (!self.returns_merged and merge_returning.isAction(f.name)) {
+                    const text = merge_returning.misplaced;
+                    return self.addErrorAt(f.name, .invalid_expression, text, .{});
+                }
                 const is_trigram = f.is_operator and trigram_function.signOf(f.name) != null;
                 if (is_trigram) {
                     // `typing.zig` knows whether the database has it.

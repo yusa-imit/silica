@@ -340,10 +340,6 @@ test "what WITH refuses for changes" {
         "CREATE VIEW v AS WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
     );
     try session.expectError(
-        error.ParseError,
-        "WITH x AS (MERGE INTO t USING u ON t.id = u.id WHEN MATCHED THEN DELETE) SELECT 1",
-    );
-    try session.expectError(
         error.AnalysisError,
         "WITH RECURSIVE x AS (DELETE FROM t WHERE id IN (SELECT id FROM x) RETURNING id) " ++
             "SELECT * FROM x",

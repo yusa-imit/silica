@@ -921,8 +921,8 @@ pub const CteDefinition = struct {
 
     pub const Body = union(enum) {
         select: *const SelectStmt,
-        /// An INSERT, an UPDATE or a DELETE. The rows are those of its RETURNING. Only the WITH of
-        /// a whole statement can have one.
+        /// An INSERT, an UPDATE, a DELETE or a MERGE. The rows are those of its RETURNING. Only the
+        /// WITH of a whole statement can have one.
         change: *const Stmt,
     };
 };
@@ -1073,6 +1073,7 @@ pub const MergeStmt = struct {
     source: *const TableRef,
     on: *const Expr,
     when_clauses: []const MergeWhenClause,
+    returning: ?[]const ResultColumn = null,
 };
 
 /// Whose values the identity columns get, if a statement has some for them.
@@ -2605,7 +2606,7 @@ pub const Stmt = union(enum) {
     /// The RETURNING of a statement that changes rows, or null.
     pub fn returning(self: *const Stmt) ?[]const ResultColumn {
         return switch (self.*) {
-            inline .insert, .update, .delete => |*stmt| stmt.returning,
+            inline .insert, .update, .delete, .merge => |*stmt| stmt.returning,
             else => null,
         };
     }

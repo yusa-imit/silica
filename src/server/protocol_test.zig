@@ -695,6 +695,19 @@ test "the statement behind WITH has the tag" {
     );
 }
 
+test "a client gets the rows of RETURNING of a MERGE" {
+    try expectTranscript(
+        \\Q CREATE TABLE t AS SELECT 1 AS id, 'a' AS x; CREATE TABLE s AS SELECT 1 AS k
+        \\=> C SELECT 1 ; C SELECT 1 ; Z I
+        \\P ~MERGE INTO t USING s ON id = k WHEN MATCHED THEN DELETE RETURNING merge_action(), *~
+        \\B ~~~~
+        \\D P
+        \\E
+        \\S
+        \\=> 1 ; 2 ; T merge_action:25 k:23 id:23 x:25 ; D DELETE|1|1|a ; C MERGE 1 ; Z I
+    );
+}
+
 test "names of statements and portals" {
     try expectTranscript(
         \\Q CREATE TABLE t (id INTEGER PRIMARY KEY)
