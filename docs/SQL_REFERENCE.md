@@ -2169,7 +2169,8 @@ SELECT room, range_agg(during) FROM bookings GROUP BY room;
 ```
 
 Each type is also a function that makes its ranges: `int4range(1, 5)`, `int4range(1, 5, '[]')` with both ends in
-it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` takes any number of ranges.
+it, and `int4range(1, NULL)` without an upper one. `int4multirange(a, b, ...)` takes any number of ranges, and
+`int4multirange(VARIADIC list)` those of an array.
 
 | Operator | Description |
 |----------|-------------|

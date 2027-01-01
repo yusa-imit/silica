@@ -100,3 +100,19 @@ SELECT id, range_agg(a) OVER (ORDER BY id) FROM m ORDER BY id;
 --> 3|{[1,3),[5,7)}
 SELECT range_agg(id) FROM m;
 --> ERROR 42883: function range_agg(integer) does not exist
+SELECT int8multirange(VARIADIC ARRAY[int8range(1,3), int8range(2,5), int8range(7,8)]);
+--> {[1,5),[7,8)}
+SELECT int8multirange(VARIADIC NULL);
+--> NULL
+SELECT int8multirange(VARIADIC NULL::int8range[]);
+--> NULL
+SELECT int8multirange(VARIADIC ARRAY[int8range(1,3), NULL]);
+--> ERROR 22004: multirange values cannot contain null members
+SELECT int8multirange(VARIADIC ARRAY[1, 2]);
+--> ERROR 42883: function int8multirange(integer[]) does not exist
+SELECT int8multirange(VARIADIC ARRAY[int4range(1,3)]);
+--> ERROR 42883: function int8multirange(int4range[]) does not exist
+SELECT int8multirange(int8range(1,2), VARIADIC ARRAY[int8range(5,6)]);
+--> ERROR 42883: function int8multirange(int8range, int8range[]) does not exist
+SELECT datemultirange(VARIADIC ARRAY[daterange('2024-01-01', '2024-02-01')]), nummultirange(VARIADIC ARRAY['[1,2]'::numrange]);
+--> {[2024-01-01,2024-02-01)}|{[1,2]}

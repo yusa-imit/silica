@@ -105,6 +105,10 @@ test "conditions of triggers" {
     try expectAnswers("trigger_condition");
 }
 
+test "conditions of triggers read columns of all types" {
+    try expectAnswers("trigger_condition_type");
+}
+
 test "functions and triggers that call themselves" {
     try expectAnswers("plpgsql_depth");
 }

@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `money(5)`, `macaddr('08002b010203')`, `regclass('users')`, `name('abc')` and `oid('5')` are casts, as `date('...')`
   was already, and so are `status('open')` for an enum and `price(5)` for a domain. They were unknown functions.
 - A function in PL/pgSQL can have parameters of the type `record`, for rows of any table or query. It was an error.
+- `int8multirange(VARIADIC array)` and its like, for the ranges of an array. It was an error.
 - `CHECKPOINT`, and `DROP DATABASE IF EXISTS` for a database that is not there, as scripts use them. They were errors.
 - **The shell can edit, repeat and complete statements**: the arrow keys and those of Emacs move in a statement of
   several lines and bring back earlier ones, and Tab completes keywords, functions, commands, tables and columns. An
@@ -515,6 +516,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- **The `WHEN` of a trigger took a list, a range or a `tsvector` of the row for a text.** `NEW.tags @> '{new}'` was the
+  error "invalid input syntax for type json", which stopped the INSERT, and `NEW.words @@ '!old'` could be wrong.
 - `DROP EXTENSION ... CASCADE` and `DROP TYPE ... CASCADE` counted an index with an expression and a condition twice, and
   then said that it does not exist.
 - `ORDER BY` of the path that CYCLE gives compared texts, so that the row 10 came before the row 2. The path has rows

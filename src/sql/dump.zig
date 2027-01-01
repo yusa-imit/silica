@@ -659,7 +659,11 @@ pub const Dump = struct {
             if (i > 0) try self.out.writeAll(", ");
             switch (index.partAt(i)) {
                 .column => |place| try self.writeName(table.columns[place].name),
-                .expression => |sql| try self.writeExpression("", sql, ""),
+                // `a AT TIME ZONE 'UTC'` is a call too, and has no parentheses of its own.
+                .expression => |sql| if (standsAlone(sql) or standsAlone(argumentsOf(sql)))
+                    try self.writeExpression("", sql, "")
+                else
+                    try self.writeExpression("(", sql, ")"),
             }
             if (index.classAt(i)) |class| try self.out.print(" {s}", .{class});
             try self.out.print("{f}", .{index.orderAt(i)});
@@ -1908,6 +1912,21 @@ fn standsAlone(sql: []const u8) bool {
     }
 }
 
+/// What stands behind the name of a function in the text of a call. Empty if it does not begin
+/// with a name.
+fn argumentsOf(sql: []const u8) []const u8 {
+    var tokens: tokenizer.Tokenizer = .init(sql);
+    while (true) {
+        _ = tokens.next(); // The name, or the schema.
+        const next = tokens.next();
+        switch (next.type) {
+            .dot => {},
+            .left_paren => return sql[next.start..],
+            else => return "",
+        }
+    }
+}
+
 // ── Tests ──
 
 const testing = std.testing;
@@ -2174,6 +2193,17 @@ test "a dump makes constraints and indexes of several columns again" {
         \\CREATE INDEX by_b ON t (b, a) INCLUDE (c);
         \\CREATE UNIQUE INDEX "by c" ON t USING HASH (c, b, a);
         \\INSERT INTO t VALUES (1, 'x', '2024-01-01'), (5, 'it''s', '2024-01-01');
+        \\
+    );
+}
+
+test "a dump makes indexes of expressions again" {
+    try expectRoundTrip(
+        \\CREATE TABLE t (a TIMESTAMPTZ, b TEXT, n INTEGER);
+        \\CREATE INDEX ON t ((a AT TIME ZONE 'Asia/Seoul'));
+        \\CREATE INDEX ON t ((timezone('UTC', a) AT TIME ZONE lower('UTC')), (b || 'x') DESC);
+        \\CREATE INDEX ON t (public.lower(b), (trim(BOTH 'x' FROM b)), ((n)), (-n), (n::text));
+        \\CREATE TABLE days (a TIMESTAMPTZ) PARTITION BY RANGE ((a AT TIME ZONE 'UTC'));
         \\
     );
 }
