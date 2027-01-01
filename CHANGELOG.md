@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **The types `MACADDR` and `MACADDR8`**, for the addresses of network cards, **and `MONEY`**, with the operators, the
   casts, the texts and the numbers of PostgreSQL. They were errors. See
   [Network Types](docs/SQL_REFERENCE.md#network-types) and [Money Type](docs/SQL_REFERENCE.md#money-type).
+- **The type `POINT`**, with its two numbers (`at[0]`), the distance (`a <-> b`) and the other operators between points.
+  It was an error. See [Point Type](docs/SQL_REFERENCE.md#point-type).
+- `money(5)`, `macaddr('08002b010203')`, `regclass('users')`, `name('abc')` and `oid('5')` are casts, as `date('...')`
+  was already. They were unknown functions.
 - **The shell can edit, repeat and complete statements**: the arrow keys and those of Emacs move in a statement of
   several lines and bring back earlier ones, and Tab completes keywords, functions, commands, tables and columns. An
   arrow key wrote `^[[D` before. What was typed is kept in `~/.silica_history`, without passwords. See

@@ -105,7 +105,7 @@ test "a type that is not there is named" {
             "\"in teger\" NOT NULL",
         },
         .{ "SELECT CAST(1 AS strng)", "42704", "type \"strng\" does not exist", "strng)" },
-        .{ "SELECT CAST(1 AS point)", "0A000", "type point is not supported", "point)" },
+        .{ "SELECT CAST(1 AS circle)", "0A000", "type circle is not supported", "circle)" },
         .{ "CREATE TABLE n (c LSEG)", "0A000", "type lseg is not supported", "LSEG)" },
         .{
             "CREATE TABLE n (at TIMETZ)",

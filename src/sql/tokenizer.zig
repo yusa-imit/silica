@@ -235,6 +235,7 @@ pub const TokenType = enum {
     /// One of `trigram_function.signs`.
     trigram_operator, // <%
     vector_operator, // <=>
+    same_as, // ~=
     network_operator, // <<= and >>=
     /// `^@`
     begins_with,
@@ -681,6 +682,10 @@ pub const Tokenizer = struct {
                 if (std.mem.startsWith(u8, self.source[start..], "~*")) {
                     self.pos += 2;
                     return .{ .type = .regex_match_any_case, .start = start, .len = 2 };
+                }
+                if (std.mem.startsWith(u8, self.source[start..], "~=")) {
+                    self.pos += 2;
+                    return .{ .type = .same_as, .start = start, .len = 2 };
                 }
                 return self.singleChar(.bitwise_not);
             },

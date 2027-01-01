@@ -1457,18 +1457,26 @@ pub fn ofShortReal(value: f32) f64 {
 
 /// The fewest digits that give the number back, with an exponent where PostgreSQL has one: `1e+15`
 /// and `1e-05`, but `123456789012345` and `0.0001`.
-fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
-    if (std.math.isNan(value)) return gpa.dupe(u8, "NaN");
-    if (std.math.isInf(value)) return gpa.dupe(u8, if (value < 0) "-Infinity" else "Infinity");
+pub fn writeReal(out: *std.Io.Writer, value: f64) std.Io.Writer.Error!void {
+    if (std.math.isNan(value)) return out.writeAll("NaN");
+    if (std.math.isInf(value)) return out.writeAll(if (value < 0) "-Infinity" else "Infinity");
     var buffer: [64]u8 = undefined;
     // SAFETY: the shortest text of an f64 has at most 24 characters.
     const text = std.fmt.bufPrint(&buffer, "{e}", .{value}) catch unreachable;
     const digits, const power = std.mem.cutScalarLast(u8, text, 'e').?;
     // SAFETY: that is how `{e}` ends.
     const exponent = std.fmt.parseInt(i32, power, 10) catch unreachable;
-    if (exponent >= -4 and exponent < 15) return std.fmt.allocPrint(gpa, "{d}", .{value});
+    if (exponent >= -4 and exponent < 15) return out.print("{d}", .{value});
     const sign = if (exponent < 0) "-" else "+";
-    return std.fmt.allocPrint(gpa, "{s}e{s}{d:0>2}", .{ digits, sign, @abs(exponent) });
+    try out.print("{s}e{s}{d:0>2}", .{ digits, sign, @abs(exponent) });
+}
+
+/// As `writeReal`. The caller owns the text.
+fn formatReal(gpa: Allocator, value: f64) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    writeReal(&out.writer, value) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 pub fn formatDate(gpa: Allocator, days: i32) error{OutOfMemory}![]u8 {

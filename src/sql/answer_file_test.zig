@@ -1032,3 +1032,7 @@ test "the addresses of network cards have the answers of PostgreSQL" {
 test "amounts of money have the answers of PostgreSQL" {
     try expectAnswers("money");
 }
+
+test "points have the answers of PostgreSQL" {
+    try expectAnswers("point");
+}

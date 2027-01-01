@@ -145,7 +145,7 @@ pub fn add(
     index.index_name = try schema.beside(gpa, table.name, constraint.name);
     index.index_type = method;
     index.included_columns = stmt.included_columns;
-    const class: catalog.GinOpClass = .ofIndex(method, made.types, made.index.classes);
+    const class: catalog.GinOpClass = .ofIndex(method, made.targets, made.index.classes);
     // An index of trigrams does not know which texts are equal, so this one has the texts.
     index.gin_opclass = if (class == .range_ops) class else .none;
     if (class != .none) try index_rule.checkForParts(db, stmt, method, class);

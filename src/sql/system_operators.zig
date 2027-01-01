@@ -179,6 +179,7 @@ pub const classes = [_]Class{
     .of(.hash, "text_pattern_ops", 10056, "text_pattern_ops", 2229, 25, 0),
     .of(.hash, "varchar_pattern_ops", 10057, "text_pattern_ops", 2229, 25, 0),
     .of(.hash, "bpchar_pattern_ops", 10058, "bpchar_pattern_ops", 2231, 1042, 0),
+    .of(.gist, "point_ops", 10061, "point_ops", 1029, 600, 603),
     .of(.gist, "tsvector_ops", 10072, "tsvector_ops", 3655, 3614, 3642),
     .of(.gist, "tsquery_ops", 10075, "tsquery_ops", 3702, 3615, 20),
     .of(.gist, "range_ops", 10078, "range_ops", 3919, any_range, 0),

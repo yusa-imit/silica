@@ -36,6 +36,7 @@ const json_constructor = @import("json_constructor.zig");
 const json_fields = @import("json_fields.zig");
 const json_path_function = @import("json_path_function.zig");
 const network_function = @import("network_function.zig");
+const point = @import("point.zig");
 const range_function = @import("range_function.zig");
 const range_mod = @import("range.zig");
 const named_statement = @import("named_statement.zig");
@@ -3328,6 +3329,18 @@ pub const Parser = struct {
         };
     }
 
+    /// `int4range('[1,2]')`, `regclass('users')` or `money(5)`. Null if it is no such type.
+    fn castNamed(name: []const u8, args: []const *const ast.Expr) ?@FieldType(ast.Expr, "cast") {
+        if (args.len != 1) return null;
+        var modifier: ast.TypeModifier = .{};
+        const data_type = systemTypeNamed(name, &modifier) orelse return null;
+        const kind: ?extended.Kind =
+            if (data_type == .type_extended) .of(modifier.precision) else null;
+        const is_bits = if (kind) |own| own.isBits() else false;
+        if (is_bits or (kind != .money and args[0].* != .string_literal)) return null;
+        return .{ .expr = args[0], .target_type = data_type, .modifier = modifier };
+    }
+
     /// The types that can also be written as a function, such as `date(at)`.
     const cast_functions = std.StaticStringMapWithEql(
         ast.DataType,
@@ -3375,7 +3388,7 @@ pub const Parser = struct {
         std.static_string_map.eqlAsciiIgnoreCase,
     ).initComptime(blk: {
         const names = "timetz xml xid pg_lsn regoperator " ++
-            "point line lseg box path polygon circle void record";
+            "line lseg box path polygon circle void record";
         var words = std.mem.tokenizeScalar(u8, names, ' ');
         var pairs: []const struct { []const u8 } = &.{};
         while (words.next()) |word| pairs = pairs ++ .{.{word}};
@@ -6951,6 +6964,7 @@ pub const Parser = struct {
                 .vector_operator => vector_function.functionOf(self.lexeme(self.peek())),
                 .network_operator => network_function.nameOf(self.lexeme(self.peek())),
                 .range_operator => range_function.functionOf(self.lexeme(self.peek())),
+                .same_as => point.same_function,
                 .path_exists => json_path_function.exists_operator,
                 .fields_from => try extension.nameInParser(self, "populate_record"),
                 .begins_with => "starts_with",
@@ -7676,14 +7690,8 @@ pub const Parser = struct {
                 .function = name,
             } });
         };
-        const is_text = call_args.len == 1 and call_args[0].* == .string_literal;
-        if (is_text and is_plain) if (range_mod.Kind.find(name)) |found| {
-            const is_range = found[1] == .range;
-            return self.arena.create(ast.Expr, .{ .cast = .{
-                .expr = call_args[0],
-                .target_type = if (is_range) .type_range else .type_multirange,
-                .modifier = .{ .precision = @backingInt(found[0]) },
-            } });
+        if (is_plain and own.function == null) if (castNamed(name, call_args)) |named| {
+            return self.arena.create(ast.Expr, .{ .cast = named });
         };
         const call = try set_function.standardCall(a, .{
             .name = if (own.function == null) try extension.nameInParser(self, name) else name,
@@ -8472,7 +8480,7 @@ pub const Parser = struct {
             .plus, .minus => precedence.sum,
             .star, .slash, .percent => precedence.product,
             .overlaps, .followed_by => precedence.other,
-            .trigram_operator, .network_operator, .vector_operator => precedence.other,
+            .trigram_operator, .network_operator, .vector_operator, .same_as => precedence.other,
             .range_operator, .path_exists, .fields_from, .begins_with => precedence.other,
             .power => precedence.power,
             else => if (self.wordsAhead(&at_time_zone, 0))

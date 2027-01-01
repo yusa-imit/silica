@@ -9962,7 +9962,7 @@ pub const Database = struct {
             return self.fail(EngineError.ColumnNotFound, name, text, .{name});
         }
         const gin_opclass: catalog_mod.GinOpClass =
-            .ofIndex(index_type, definition.types, definition.index.classes);
+            .ofIndex(index_type, definition.targets, definition.index.classes);
         if (gin_opclass != .none) try index_rule.checkForParts(self, stmt, index_type, gin_opclass);
 
         var index = definition.index;

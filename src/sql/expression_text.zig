@@ -13,6 +13,7 @@ const cursor = @import("cursor.zig");
 const json_constructor = @import("json_constructor.zig");
 const json_path_function = @import("json_path_function.zig");
 const pattern_list = @import("pattern_list.zig");
+const point = @import("point.zig");
 const rewrite = @import("rewrite.zig");
 const schema = @import("schema.zig");
 const select_plan = @import("select_plan.zig");
@@ -483,6 +484,8 @@ fn signOf(name: []const u8, argument_count: usize) ?[]const u8 {
         .{ "power", "^" },
         .{ "starts_with", "^@" },
         .{ "tsquery_phrase", "<->" },
+        .{ point.distance_function, "<->" },
+        .{ point.same_function, "~=" },
         .{ "network_subeq", "<<=" },
         .{ "network_supeq", ">>=" },
         .{ json_path_function.exists_operator, "@?" },

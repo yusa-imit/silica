@@ -107,7 +107,7 @@ fn appendInteger(gpa: Allocator, key: *std.ArrayList(u8), integer: anytype) Allo
 }
 
 /// A number whose order is that of the real numbers. NaN is the largest, and all are the same.
-fn orderedBits(real: f64) i64 {
+pub fn orderedBits(real: f64) i64 {
     if (std.math.isNan(real)) return std.math.maxInt(i64);
     if (real == 0) return 0; // Also -0.
     const bits: i64 = @bitCast(real);
