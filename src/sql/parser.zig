@@ -1557,6 +1557,7 @@ pub const Parser = struct {
         _ = try self.expect(.right_paren);
         if (!is_recursive) try self.with_names.append(self.infra_alloc, name);
 
+        const search = if (self.matchWord("SEARCH")) try self.parseSearchClause() else null;
         const cycle = if (self.match(.kw_cycle)) try self.parseCycleClause() else null;
 
         return .{
@@ -1567,7 +1568,7 @@ pub const Parser = struct {
                 col_names.toOwnedSlice(a) catch return error.OutOfMemory
             else
                 &.{},
-            .cycle = cycle,
+            .trail = .{ .search = search, .cycle = cycle },
         };
     }
 
@@ -1592,15 +1593,33 @@ pub const Parser = struct {
         return .{ .select = try self.arena.create(ast.SelectStmt, select) };
     }
 
-    /// column [, ...] SET mark [TO value DEFAULT value] [USING path], after CYCLE.
-    fn parseCycleClause(self: *Parser) Error!ast.CycleClause {
-        const a = self.alloc();
+    /// {DEPTH | BREADTH} FIRST BY column [, ...] SET column, after SEARCH.
+    fn parseSearchClause(self: *Parser) Error!ast.SearchClause {
+        const is_breadth_first = self.matchWord("BREADTH");
+        if (!is_breadth_first) try self.expectWord("DEPTH");
+        try self.expectWord("FIRST");
+        _ = try self.expect(.kw_by);
+        return .{
+            .columns = try self.parseTrailColumns(),
+            .is_breadth_first = is_breadth_first,
+            .column = try self.expectIdentifier(),
+        };
+    }
+
+    /// column [, ...] SET
+    fn parseTrailColumns(self: *Parser) Error![]const []const u8 {
         var columns: std.ArrayList([]const u8) = .empty;
         while (true) {
-            try columns.append(a, try self.expectIdentifier());
+            try columns.append(self.alloc(), try self.expectIdentifier());
             if (!self.match(.comma)) break;
         }
         _ = try self.expect(.kw_set);
+        return columns.items;
+    }
+
+    /// column [, ...] SET mark [TO value DEFAULT value] [USING path], after CYCLE.
+    fn parseCycleClause(self: *Parser) Error!ast.CycleClause {
+        const columns = try self.parseTrailColumns();
         const mark = try self.expectIdentifier();
         const has_values = self.match(.kw_to);
         const repeated = if (has_values)
@@ -1613,7 +1632,7 @@ pub const Parser = struct {
         else
             try self.arena.create(ast.Expr, .{ .boolean_literal = false });
         return .{
-            .columns = columns.items,
+            .columns = columns,
             .cycle_column = mark,
             .cycle_value = repeated,
             .no_cycle_value = not_repeated,
@@ -11732,8 +11751,7 @@ test "parse CYCLE clause on recursive CTE" {
     const sel = r.stmt.select;
     try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
     const cte = sel.with.queries[0];
-    try std.testing.expect(cte.cycle != null);
-    const cy = cte.cycle.?;
+    const cy = cte.trail.cycle.?;
     try std.testing.expectEqual(@as(usize, 1), cy.columns.len);
     try std.testing.expectEqualStrings("id", cy.columns[0]);
     try std.testing.expectEqualStrings("is_cycle", cy.cycle_column);
@@ -11751,7 +11769,7 @@ test "parse CYCLE clause with text TO/DEFAULT values" {
     defer r.deinit();
     const sel = r.stmt.select;
     try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
-    const cy = sel.with.queries[0].cycle.?;
+    const cy = sel.with.queries[0].trail.cycle.?;
     try std.testing.expectEqualStrings("status", cy.cycle_column);
     // Values are string literals parsed as text
     try std.testing.expect(cy.cycle_value.* == .string_literal);
@@ -11766,5 +11784,5 @@ test "parse CYCLE clause without CYCLE (no cycle field)" {
     defer r.deinit();
     const sel = r.stmt.select;
     try std.testing.expectEqual(@as(usize, 1), sel.with.queries.len);
-    try std.testing.expect(sel.with.queries[0].cycle == null);
+    try std.testing.expect(sel.with.queries[0].trail.isEmpty());
 }

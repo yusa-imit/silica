@@ -67,13 +67,13 @@ fn mistakeOfStep(cte: *const ast.CteDefinition, step: *const ast.SelectStmt) ?[]
     for (step.columns) |column| {
         if (column != .expr) continue;
         if (select_plan.contains(.aggregate, column.expr.value)) return no_aggregates;
-        if (cte.cycle != null and select_plan.contains(.window, column.expr.value)) {
-            return no_groups_in_cycle;
+        if (!cte.trail.isEmpty() and select_plan.contains(.window, column.expr.value)) {
+            return no_groups_on_trail;
         }
     }
     if (step.having != null) return no_aggregates;
     const has_groups = step.group_by.len > 0 or step.grouping_sets != null or step.distinct;
-    if (cte.cycle != null and has_groups) return no_groups_in_cycle;
+    if (!cte.trail.isEmpty() and has_groups) return no_groups_on_trail;
 
     const from = step.from orelse return outside_from;
     return mistakeOfTables(cte, .{ .first = from, .joins = step.joins });
@@ -100,7 +100,8 @@ fn mistakeOfTables(cte: *const ast.CteDefinition, tables: ast.JoinedTables) ?[]c
 const outside_from = "a query cannot read itself inside an expression";
 const no_aggregates = "a query that reads itself cannot have an aggregate over its own rows";
 const no_outer_join = "a query cannot read itself on the side of an outer join that can be NULL";
-const no_groups_in_cycle = "CYCLE does not go with DISTINCT, GROUP BY and window functions";
+const no_groups_on_trail =
+    "SEARCH and CYCLE do not go with DISTINCT, GROUP BY and window functions";
 
 fn isIn(cte: *const ast.CteDefinition, table: *const ast.TableRef) bool {
     return references(cte.name, *const ast.TableRef, table) > 0;
@@ -449,9 +450,9 @@ pub fn openRecursion(
         .names = working.columns,
         .part = part,
     };
-    if (cte.cycle) |clause| {
-        op.cycle = try .init(db, clause, working.columns);
-        op.names = op.cycle.?.names;
+    if (!cte.trail.isEmpty()) {
+        op.trail = try .init(db, &cte.trail, working.columns);
+        op.names = op.trail.?.names;
     }
     const rows: RowIterator = .from(op);
     const explanation = db.explanation orelse return rows;
@@ -477,7 +478,7 @@ const RecursionOp = struct {
     row_count: usize = 0,
     /// The keys of all rows, for UNION.
     seen: std.StringHashMapUnmanaged(void) = .empty,
-    cycle: ?Cycle = null,
+    trail: ?Trail = null,
 
     pub fn next(self: *RecursionOp) ExecError!?Row {
         while (self.part != null or try self.runAgain()) {
@@ -488,7 +489,7 @@ const RecursionOp = struct {
             errdefer row.deinit();
             try executor.giveTypes(&row, self.operation.types);
             const own_count = row.values.len;
-            const step = if (self.cycle) |*cycle| try cycle.add(&row) else null;
+            const step = if (self.trail) |*trail| try trail.add(&row) else null;
             if (self.operation.op == .@"union" and !try self.isNew(&row)) {
                 row.deinit();
                 continue;
@@ -508,11 +509,11 @@ const RecursionOp = struct {
         assert(self.part == null);
         self.working.clear();
         if (self.found_next == self.found.items.len) return false;
-        if (self.cycle) |*cycle| {
+        if (self.trail) |*trail| {
             // One row at a time, to know from which row the new ones come.
             try self.working.rows.ensureUnusedCapacity(self.db.allocator, 1);
             self.working.rows.appendAssumeCapacity(self.found.items[self.found_next]);
-            cycle.current = cycle.steps.items[self.found_next];
+            trail.current = trail.steps.items[self.found_next];
             self.found_next += 1;
         } else {
             std.mem.swap(std.ArrayList([]Value), &self.working.rows, &self.found);
@@ -536,7 +537,7 @@ const RecursionOp = struct {
     fn keep(self: *RecursionOp, values: []const Value, step: ?*const Step) Allocator.Error!void {
         const gpa = self.db.allocator;
         try self.found.ensureUnusedCapacity(gpa, 1);
-        if (self.cycle) |*cycle| try cycle.steps.append(gpa, step.?);
+        if (self.trail) |*trail| try trail.steps.append(gpa, step.?);
         self.found.appendAssumeCapacity(try dupeValues(gpa, values));
     }
 
@@ -553,7 +554,7 @@ const RecursionOp = struct {
         var keys = self.seen.keyIterator();
         while (keys.next()) |key| gpa.free(key.*);
         self.seen.deinit(gpa);
-        if (self.cycle) |*cycle| cycle.deinit(gpa);
+        if (self.trail) |*trail| trail.deinit(gpa);
         self.working.destroy();
         gpa.destroy(self);
     }
@@ -565,23 +566,32 @@ const RecursionOp = struct {
 
 /// A row on the way from a row of the first part to the one that is read now.
 const Step = struct {
-    /// The columns that CYCLE names, to compare them and to show them.
-    key: []const u8,
-    text: []const u8,
     before: ?*const Step,
+    /// 0 for a row of the first part.
+    depth: i64,
+    /// The columns that SEARCH names, and those that CYCLE names.
+    search: []const Value,
+    cycle: []const Value,
+    /// The key of `cycle`, to compare it.
+    key: []const u8,
     is_repeated: bool,
 };
 
-/// CYCLE marks a row that comes again on its own way, and the recursion does not go on from there.
-const Cycle = struct {
+/// What SEARCH and CYCLE show of the way to a row. CYCLE marks a row that comes again on its own
+/// way, and the recursion does not go on from there.
+const Trail = struct {
     /// Owns the steps, and what is below.
     arena: std.heap.ArenaAllocator,
     names: []const []const u8,
-    /// The numbers of the columns that CYCLE names.
-    columns: []const usize,
-    repeated: Value,
-    not_repeated: Value,
-    has_path: bool,
+    /// The numbers of the columns that the two name.
+    search: []const usize = &.{},
+    cycle: []const usize = &.{},
+    /// The names of the fields of their rows, as `Record` has them.
+    search_fields: []const u8 = "",
+    cycle_fields: []const u8 = "",
+    added: []const ast.Trail.Column,
+    repeated: Value = .null_value,
+    not_repeated: Value = .null_value,
     /// The steps of the rows in `RecursionOp.found`.
     steps: std.ArrayList(*const Step) = .empty,
     current: ?*const Step = null,
@@ -589,118 +599,148 @@ const Cycle = struct {
 
     fn init(
         db: *Database,
-        clause: ast.CycleClause,
+        clauses: *const ast.Trail,
         own: []const []const u8,
-    ) EngineError!Cycle {
+    ) EngineError!Trail {
         var arena: std.heap.ArenaAllocator = .init(db.allocator);
         errdefer arena.deinit();
         const gpa = arena.allocator();
+        const added = clauses.columns(try gpa.create([3]ast.Trail.Column));
         var names: std.ArrayList([]const u8) = .empty;
         try names.appendSlice(gpa, own);
-        try names.append(gpa, clause.cycle_column);
-        if (clause.path_column) |name| try names.append(gpa, name);
-        const numbers = try gpa.alloc(usize, clause.columns.len);
-        for (numbers, clause.columns) |*number, column| {
+        for (added) |column| try names.append(gpa, column.name);
+        var trail: Trail = .{ .arena = arena, .names = names.items, .added = added };
+        if (clauses.search) |search| {
+            trail.search = try numbersOf(gpa, search.columns, own);
+            const first: []const []const u8 = if (search.is_breadth_first) &.{"*DEPTH*"} else &.{};
+            trail.search_fields = try fieldsOf(gpa, &.{ first, search.columns });
+        }
+        if (clauses.cycle) |cycle| {
+            trail.cycle = try numbersOf(gpa, cycle.columns, own);
+            trail.cycle_fields = try fieldsOf(gpa, &.{cycle.columns});
+            trail.repeated = try db.constant(gpa, cycle.cycle_value);
+            trail.not_repeated = try db.constant(gpa, cycle.no_cycle_value);
+        }
+        trail.arena = arena;
+        return trail;
+    }
+
+    fn numbersOf(
+        gpa: Allocator,
+        columns: []const []const u8,
+        own: []const []const u8,
+    ) EngineError![]const usize {
+        const numbers = try gpa.alloc(usize, columns.len);
+        for (numbers, columns) |*number, column| {
             number.* = for (own, 0..) |name, i| {
                 if (std.ascii.eqlIgnoreCase(name, column)) break i;
             } else return EngineError.ColumnNotFound;
         }
-        const repeated = try db.constant(gpa, clause.cycle_value);
-        const not_repeated = try db.constant(gpa, clause.no_cycle_value);
-        return .{
-            .arena = arena,
-            .names = names.items,
-            .columns = numbers,
-            .repeated = repeated,
-            .not_repeated = not_repeated,
-            .has_path = clause.path_column != null,
-        };
+        return numbers;
     }
 
-    fn deinit(self: *Cycle, gpa: Allocator) void {
+    fn fieldsOf(
+        gpa: Allocator,
+        lists: []const []const []const u8,
+    ) Allocator.Error![]const u8 {
+        var text: std.ArrayList(u8) = .empty;
+        for (lists) |names| for (names) |name| {
+            try text.appendSlice(gpa, name);
+            try text.append(gpa, 0);
+        };
+        return text.items;
+    }
+
+    fn deinit(self: *Trail, gpa: Allocator) void {
         self.shared_names.close();
         self.steps.deinit(gpa);
         self.arena.deinit();
     }
 
-    /// Gives a row the columns of CYCLE.
-    fn add(self: *Cycle, row: *Row) ExecError!*const Step {
+    /// Gives a row the columns of the two clauses.
+    fn add(self: *Trail, row: *Row) ExecError!*const Step {
+        const gpa = row.allocator;
         const step = try self.stepOf(row.values);
+        var values: [3]Value = @splat(.null_value);
+        errdefer for (values) |value| value.free(gpa);
+        for (values[0..self.added.len], self.added, 0..) |*value, column, i| {
+            value.* = switch (column.kind) {
+                .rows => if (i == 0)
+                    try rowsTo(gpa, step, .search, self.search_fields)
+                else
+                    try rowsTo(gpa, step, .cycle, self.cycle_fields),
+                .depth => try placeOf(gpa, step, self.search_fields),
+                .mark => try (if (step.is_repeated) self.repeated else self.not_repeated).dupe(gpa),
+            };
+        }
         const count = row.values.len;
-        row.rename(try self.shared_names.of(row.allocator, self.names));
-        const mark = if (step.is_repeated) self.repeated else self.not_repeated;
-        const path: Value = if (self.has_path) try pathOf(row.allocator, step) else .null_value;
-        errdefer path.free(row.allocator);
-        const own_mark = try mark.dupe(row.allocator);
-        errdefer own_mark.free(row.allocator);
-        row.values = try row.allocator.realloc(row.values, self.names.len);
-        row.values[count] = own_mark;
-        if (self.has_path) row.values[count + 1] = path;
+        row.rename(try self.shared_names.of(gpa, self.names));
+        row.values = try gpa.realloc(row.values, self.names.len);
+        @memcpy(row.values[count..], values[0..self.added.len]);
         return step;
     }
 
-    fn stepOf(self: *Cycle, values: []const Value) ExecError!*const Step {
+    fn stepOf(self: *Trail, values: []const Value) ExecError!*const Step {
         const gpa = self.arena.allocator();
-        const named = try gpa.alloc(Value, self.columns.len);
-        defer gpa.free(named);
-        for (named, self.columns) |*value, number| value.* = values[number];
-        const key = try value_key.ofRow(gpa, named);
-        var before = self.current;
-        const is_repeated = while (before) |step| : (before = step.before) {
-            if (std.mem.eql(u8, step.key, key)) break true;
-        } else false;
         const step = try gpa.create(Step);
         step.* = .{
-            .key = key,
-            .text = if (self.has_path) try rowText(gpa, named) else "",
             .before = self.current,
-            .is_repeated = is_repeated,
+            .depth = if (self.current) |before| before.depth + 1 else 0,
+            .search = try named(gpa, self.search, values),
+            .cycle = try named(gpa, self.cycle, values),
+            .key = "",
+            .is_repeated = false,
         };
+        if (self.cycle.len == 0) return step;
+        step.key = try value_key.ofRow(gpa, step.cycle);
+        var before = step.before;
+        step.is_repeated = while (before) |own| : (before = own.before) {
+            if (std.mem.eql(u8, own.key, step.key)) break true;
+        } else false;
         return step;
     }
 };
 
-/// The rows from the first one to `last`, as an array of texts.
-fn pathOf(gpa: Allocator, last: *const Step) Allocator.Error!Value {
-    var count: usize = 0;
+fn named(
+    gpa: Allocator,
+    numbers: []const usize,
+    values: []const Value,
+) Allocator.Error![]const Value {
+    const result = try gpa.alloc(Value, numbers.len);
+    for (result, numbers) |*to, number| to.* = try values[number].dupe(gpa);
+    return result;
+}
+
+/// The rows from the first one to `last`, as an array.
+fn rowsTo(
+    gpa: Allocator,
+    last: *const Step,
+    comptime clause: enum { search, cycle },
+    fields: []const u8,
+) Allocator.Error!Value {
+    const rows = try gpa.alloc(Value, @intCast(last.depth + 1));
+    @memset(rows, .null_value);
+    errdefer freeValues(gpa, rows);
     var next: ?*const Step = last;
-    while (next) |step| : (next = step.before) count += 1;
-    const texts = try gpa.alloc(Value, count);
-    @memset(texts, .null_value);
-    errdefer freeValues(gpa, texts);
-    next = last;
     while (next) |step| : (next = step.before) {
-        count -= 1;
-        texts[count] = .{ .text = try gpa.dupe(u8, step.text) };
+        const row: Value = .{ .record = .{
+            .names = fields,
+            .values = @field(step, @tagName(clause)),
+        } };
+        rows[@intCast(step.depth)] = try row.dupe(gpa);
     }
-    assert(count == 0);
-    return .{ .array = texts };
+    return .{ .array = rows };
 }
 
-/// `(1,a)`, as PostgreSQL writes a row.
-fn rowText(gpa: Allocator, values: []const Value) ExecError![]const u8 {
-    var result: std.ArrayList(u8) = .empty;
-    errdefer result.deinit(gpa);
-    try result.append(gpa, '(');
-    for (values, 0..) |value, i| {
-        if (i > 0) try result.append(gpa, ',');
-        if (value == .null_value) continue;
-        const text = try cast.format(gpa, value);
-        defer gpa.free(text);
-        const has_quotes = text.len == 0 or
-            std.mem.findAny(u8, text, "\"\\(), \t\n\r\x0b\x0c") != null;
-        if (has_quotes) try result.append(gpa, '"');
-        for (text) |byte| {
-            if (byte == '"' or byte == '\\') try result.append(gpa, byte);
-            try result.append(gpa, byte);
-        }
-        if (has_quotes) try result.append(gpa, '"');
-    }
-    try result.append(gpa, ')');
-    return result.toOwnedSlice(gpa);
+/// The depth of a row with the columns of SEARCH BREADTH FIRST behind it.
+fn placeOf(gpa: Allocator, step: *const Step, fields: []const u8) Allocator.Error!Value {
+    const values = try gpa.alloc(Value, 1 + step.search.len);
+    @memset(values, .null_value);
+    errdefer freeValues(gpa, values);
+    values[0] = .{ .integer = step.depth };
+    for (values[1..], step.search) |*to, value| to.* = try value.dupe(gpa);
+    return .{ .record = .{ .names = try gpa.dupe(u8, fields), .values = values } };
 }
-
-// ── Helpers ──
 
 pub fn dupeValues(gpa: Allocator, values: []const Value) Allocator.Error![]Value {
     const copy = try gpa.alloc(Value, values.len);

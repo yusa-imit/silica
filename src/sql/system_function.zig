@@ -1251,9 +1251,12 @@ pub const Call = struct {
         const found = parser.parseOnlyType() catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             // A type that no column can have, such as `unknown` and the one of the rows of a table.
-            const schema, const name = try self.splitName(text) orelse return null;
+            const element = std.mem.cutSuffix(u8, text, "[]");
+            const schema, const own = try self.splitName(element orelse text) orelse return null;
             const number: ?u32 =
-                if (schema) |own| self.snapshot.findSchema(own) orelse return null else null;
+                if (schema) |found| self.snapshot.findSchema(found) orelse return null else null;
+            const is_array = element != null; // `record[]` is `_record`.
+            const name = if (is_array) try std.mem.concat(self.arena, u8, &.{ "_", own }) else own;
             return self.snapshot.findType(number, name);
         };
         const target: cast.Target = .fromAst(found.data_type, found.modifier);

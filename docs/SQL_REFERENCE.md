@@ -1329,6 +1329,21 @@ with more than a million rows fails with `RecursionTooLong`; see `Database.recur
 `CYCLE columns SET mark [TO value DEFAULT value] [USING path]` marks a row whose columns were there
 already on the way to it, and does not go on from there.
 
+`SEARCH DEPTH FIRST BY columns SET column` makes a column to sort by, for the order of a tree that is
+written line by line: first a row, then all that come from it, and then the next one. With `BREADTH`
+in the place of `DEPTH`, the rows of one depth come before those of the next. It stands before CYCLE.
+
+```sql
+WITH RECURSIVE tree AS (
+    SELECT id, name FROM employees WHERE manager_id IS NULL
+    UNION ALL
+    SELECT e.id, e.name FROM tree t JOIN employees e ON e.manager_id = t.id
+) SEARCH DEPTH FIRST BY id SET place
+SELECT id, name, cardinality(place) AS level FROM tree ORDER BY place;
+```
+
+With either of the two, the last SELECT has no DISTINCT, GROUP BY or window functions.
+
 #### Changes in and behind WITH
 
 INSERT, UPDATE, DELETE and MERGE can follow WITH and read its queries. A query of WITH can be an INSERT,

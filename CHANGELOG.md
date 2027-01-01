@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [Network Types](docs/SQL_REFERENCE.md#network-types) and [Money Type](docs/SQL_REFERENCE.md#money-type).
 - **The type `POINT`**, with its two numbers (`at[0]`), the distance (`a <-> b`) and the other operators between points.
   It was an error. See [Point Type](docs/SQL_REFERENCE.md#point-type).
+- `SEARCH DEPTH FIRST BY` and `SEARCH BREADTH FIRST BY` of `WITH RECURSIVE`: a column with the order of a tree.
 - `money(5)`, `macaddr('08002b010203')`, `regclass('users')`, `name('abc')` and `oid('5')` are casts, as `date('...')`
   was already. They were unknown functions.
 - **The shell can edit, repeat and complete statements**: the arrow keys and those of Emacs move in a statement of
@@ -512,6 +513,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- `ORDER BY` of the path that CYCLE gives compared texts, so that the row 10 came before the row 2. The path has rows
+  now, as in PostgreSQL.
 - **A power cut while a new database was made** could leave a file that no start opened any more, until somebody deleted
   it. Nothing that was committed was lost. A new database now gets its name when it is complete; until then, the file is
   called `NAME-new`.
