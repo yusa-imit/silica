@@ -1,6 +1,6 @@
 //! How PostgreSQL shall store something: `WITH (fillfactor = 70)`, `USING heap`,
 //! `TABLESPACE pg_default` and their like. Silica stores rows in one way only. It checks the words
-//! as PostgreSQL does, and forgets them.
+//! as PostgreSQL does, and forgets all but those of an HNSW index.
 
 const std = @import("std");
 
@@ -126,18 +126,29 @@ const invalid_value = "22023";
 
 /// `(fillfactor = 70, ...)`, behind WITH or SET.
 pub fn parseList(parser: *Parser, kind: Kind) Error!ast.ViewChange {
-    return parseNames(parser, kind, true);
+    return (try parseNames(parser, kind, true)).view;
+}
+
+/// The same behind CREATE INDEX.
+pub fn parseOfIndex(parser: *Parser, method: ?[]const u8) Error!ast.GraphOptions {
+    const first = parser.peek();
+    const options = (try parseNames(parser, .ofIndex(method), true)).graph;
+    if (options.width >= 2 * options.degree) return options;
+    const text = "ef_construction must be greater than or equal to 2 * m";
+    return parser.refuse(first, invalid_value, text, .{});
 }
 
 /// `(fillfactor, ...)`, behind RESET. PostgreSQL takes any name.
 pub fn parseReset(parser: *Parser, kind: Kind) Error!ast.ViewChange {
-    return parseNames(parser, kind, false);
+    return (try parseNames(parser, kind, false)).view;
 }
 
-/// Only the options of a view change something here.
-fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!ast.ViewChange {
+/// The options that change something here.
+const Found = struct { view: ast.ViewChange = .{}, graph: ast.GraphOptions = .{} };
+
+fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!Found {
     _ = try parser.expect(.left_paren);
-    var found: ast.ViewChange = .{};
+    var found: Found = .{};
     var names: std.ArrayList([]const u8) = .empty;
     while (true) {
         const start = parser.pos;
@@ -151,7 +162,8 @@ fn parseNames(parser: *Parser, kind: Kind, has_values: bool) Error!ast.ViewChang
         };
         // One of the other table is none of this one.
         if (option.name_place == 0) try names.append(parser.arena.allocator(), text);
-        if (kind == .view) noteOption(&found, text, if (has_values) option.value else null);
+        if (kind == .view) noteOption(&found.view, text, if (has_values) option.value else null);
+        if (kind == .hnsw and has_values) noteGraphOption(&found.graph, text, option.value);
         if (!parser.match(.comma)) break;
     }
     _ = try parser.expect(.right_paren);
@@ -174,6 +186,13 @@ fn noteOption(found: *ast.ViewChange, name: []const u8, value: ?[]const u8) void
         .usual;
     if (std.mem.eql(u8, name, "security_barrier")) found.security_barrier = choice;
     if (std.mem.eql(u8, name, "security_invoker")) found.security_invoker = choice;
+}
+
+fn noteGraphOption(found: *ast.GraphOptions, name: []const u8, value: []const u8) void {
+    // SAFETY: `checkValue` has read the number, and it is at most 1000.
+    const number = std.fmt.parseFloat(f64, value) catch unreachable;
+    const own = if (std.mem.eql(u8, name, "m")) &found.degree else &found.width;
+    own.* = @intFromFloat(@round(number));
 }
 
 const Option = struct {

@@ -117,8 +117,8 @@ Silica finds its plans without them, so `SET enable_seqscan = off` does not make
 [EXPLAIN](SQL_REFERENCE.md#explain) shows what it does. The one that it looks at is `join_collapse_limit`: with 1, the
 tables of a query are joined [in the order of FROM](SQL_REFERENCE.md#the-order-of-joins). All other values do the same.
 
-The settings of the extension [`vector`](SQL_REFERENCE.md#vector) that begin with `hnsw.` and `ivfflat.` change nothing
-either, because a query for the nearest vectors reads all of them.
+Of the settings of the extension [`vector`](SQL_REFERENCE.md#vector), `hnsw.ef_search` and `hnsw.max_scan_tuples` say how
+far an index for the nearest vectors looks. The others, and those that begin with `ivfflat.`, change nothing.
 
 A commit waits for the disk whatever `synchronous_commit` says.
 

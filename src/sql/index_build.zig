@@ -17,6 +17,7 @@ const EntryBatch = @import("../storage/entry_batch.zig").EntryBatch;
 const executor = @import("executor.zig");
 const Value = executor.Value;
 const gin_index = @import("../storage/gin_index.zig");
+const graph_entries = @import("graph_entries.zig");
 const index_rule = @import("index_rule.zig");
 const interrupt = @import("interrupt.zig");
 const StoredRow = engine.StoredRow;
@@ -47,6 +48,11 @@ pub fn fill(
         .batch = .init(db.allocator, size_max),
     };
     defer builder.batch.deinit();
+    if (index.entries() == .graph) {
+        builder.graph = graph_entries.Filler.open(db, index, size_max) catch |err|
+            return Database.rowWriteError(err);
+    }
+    defer if (builder.graph) |*graph| graph.close();
     var tree: BTree = .init(db.pages, table.data_root_page_id);
     var cursor: Cursor = .init(db.allocator, &tree);
     defer cursor.deinit();
@@ -71,6 +77,7 @@ pub fn fill(
         builder.add(gpa, values, &row, entry.key) catch |err| return Database.rowWriteError(err);
         if (builder.batch.isFull()) try builder.write();
     }
+    if (builder.graph) |*graph| graph.finish() catch |err| return Database.rowWriteError(err);
     try builder.write();
     if (builder.duplicate_count == 0) return;
     const text = "table {s}: {d} rows have the same values in the unique columns ({f}) as another";
@@ -83,6 +90,8 @@ const Builder = struct {
     index: *const IndexInfo,
     duplicates: Duplicates,
     batch: EntryBatch,
+    /// Of an HNSW index, which has nothing in `batch`.
+    graph: ?graph_entries.Filler = null,
     /// Whether the index has the entries of a batch before.
     has_entries: bool = false,
     duplicate_count: usize = 0,
@@ -96,6 +105,7 @@ const Builder = struct {
         row_key: []const u8,
     ) !void {
         const db = self.db;
+        if (self.graph) |*graph| return graph.add(gpa, values, row_key);
         if (self.index.entries() == .ranges) {
             const keys = try range_entries.keysFor(db, gpa, self.table, self.index, values);
             for (keys) |key| try self.batch.add(.{ key, row_key }, "", false);

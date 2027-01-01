@@ -39,12 +39,17 @@ pub const schema_clock = @import("storage/schema_clock.zig");
 pub const storage = @import("storage/storage.zig");
 pub const btree = @import("storage/btree.zig");
 pub const gin_index = @import("storage/gin_index.zig");
+pub const graph_memory = @import("storage/graph_memory.zig");
+pub const graph_tree = @import("storage/graph_tree.zig");
+pub const nearest_graph = @import("storage/nearest_graph.zig");
+pub const vector_code = @import("storage/vector_code.zig");
 pub const entry_batch = @import("storage/entry_batch.zig");
 pub const overflow = @import("storage/overflow.zig");
 pub const fuzz = @import("storage/fuzz.zig");
 
 // SQL modules
 pub const join_graph = @import("sql/join_graph.zig");
+pub const nearest_scan = @import("sql/nearest_scan.zig");
 pub const join_order = @import("sql/join_order.zig");
 pub const row_guess = @import("sql/row_guess.zig");
 pub const schema = @import("sql/schema.zig");
@@ -254,6 +259,7 @@ pub const index_only_test = @import("sql/index_only_test.zig");
 pub const index_rule_test = @import("sql/index_rule_test.zig");
 pub const index_search_test = @import("sql/index_search_test.zig");
 pub const exclusion_test = @import("sql/exclusion_test.zig");
+pub const nearest_index_test = @import("sql/nearest_index_test.zig");
 pub const range_index_test = @import("sql/range_index_test.zig");
 pub const index_test = @import("sql/index_test.zig");
 pub const insert_select_test = @import("sql/insert_select_test.zig");

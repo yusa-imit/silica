@@ -117,6 +117,8 @@ const grouped_query = @import("grouped_query.zig");
 const random_function = @import("random_function.zig");
 const range_entries = @import("range_entries.zig");
 const Hint = index_join.Hint;
+const graph_entries = @import("graph_entries.zig");
+const nearest_scan = @import("nearest_scan.zig");
 const index_search = @import("index_search.zig");
 const inside = @import("inside.zig");
 const instead_of = @import("instead_of.zig");
@@ -251,7 +253,7 @@ pub fn ginOpClassImpl(op: catalog_mod.GinOpClass) gin_index_mod.OpClass {
         .tsvector_ops => search_entries.class,
         .trgm_ops => trigram.class,
         .hstore_ops => hstore_entries.class,
-        .none, .range_ops, .several_ops => unreachable,
+        .none, .range_ops, .several_ops, .vector_ops => unreachable,
     };
 }
 
@@ -906,6 +908,7 @@ pub const OperatorChain = struct {
     scan: ?*ScanOp = null,
     index_scan: ?*IndexScanOp = null,
     gin_index_scan: ?*executor_mod.GinIndexScanOp = null,
+    nearest: ?*nearest_scan.NearestOp = null,
     /// One for WHERE, and another for HAVING.
     filters: std.ArrayListUnmanaged(*FilterOp) = .empty,
     project: ?*ProjectOp = null,
@@ -1027,6 +1030,7 @@ pub const OperatorChain = struct {
             }
             allocator.destroy(gs);
         }
+        if (self.nearest) |op| allocator.destroy(op);
         // Clean up bitmap index scan leaf operators
         for (self.bitmap_index_scans.items) |bis| {
             allocator.free(bis.lookup_key);
@@ -4998,7 +5002,12 @@ pub const Database = struct {
         return index_search.find(condition);
     }
 
-    const OrderedRows = struct { rows: RowIterator, sorted_by: SortOp.SortedBy };
+    const OrderedRows = struct {
+        rows: RowIterator,
+        sorted_by: ?SortOp.SortedBy = null,
+        /// If they have the order only about, see `nearest_scan.zig`.
+        enough: ?*SortOp.Enough = null,
+    };
 
     /// The rows of a table in the order of an index, if this is a faster way to `row_goal` of them
     /// than to sort them. `input` is the table, or a condition on it.
@@ -5021,7 +5030,7 @@ pub const Database = struct {
                 predicate,
                 items,
                 row_goal,
-                wanted,
+                if (wanted == .nearest) .all else wanted,
                 ops,
             ) orelse return null;
             const order: SortOp.SortedBy =
@@ -5043,6 +5052,28 @@ pub const Database = struct {
         });
         const table_count = try self.guessRowCount(&table);
         const policies = try self.openPolicies(scan, ops);
+        if (wanted == .nearest) if (try nearest_scan.find(&condition, items)) |found| {
+            const share = try self.shareOfRows(input, policies != null);
+            const first: nearest_scan.Search = .init(self, &found, row_goal, share);
+            const best_cost = if (best) |search| search.row_count * index_cost else table_count;
+            if (first.cost() < @min(best_cost, table_count)) {
+                const near = try self.buildNearestRows(scan, &found, &first, row_goal, ops);
+                const own = try self.explainScan(near, scan, &table, .{ .nearest = .{
+                    .condition = &condition,
+                    .index = found.index.index_name,
+                    .expr = items[0].expr,
+                } });
+                const readable = if (policies) |rules| try self.readableRows(rules, own) else own;
+                const rows = if (predicate) |expr|
+                    try self.filterRows(try self.insideOuterRow(readable, ops), expr, ops)
+                else
+                    readable;
+                return .{
+                    .rows = try self.insideOuterRow(rows, ops),
+                    .enough = &ops.nearest.?.enough,
+                };
+            }
+        };
         const ordered = try index_search.findOrdered(
             &condition,
             items,
@@ -5079,6 +5110,37 @@ pub const Database = struct {
             .rows = try self.insideOuterRow(rows, ops),
             .sorted_by = .{ .item_count = ordered.item_count, .whole_max = ordered.whole_max },
         };
+    }
+
+    /// The part of a table that the conditions on a scan of it leave.
+    fn shareOfRows(self: *Database, input: *const PlanNode, has_policies: bool) EngineError!f64 {
+        // Nobody knows how many rows the policies hide.
+        const readable: f64 = if (has_policies) index_search.share_unknown else 1;
+        var guesser: row_guess.Guesser = .init(self);
+        defer guesser.deinit();
+        const rows = try guesser.rowsOf(input, &.{}) orelse return readable;
+        const table = rows.table orelse return readable;
+        return readable * @min(rows.count / @max(table.row_count, 1), 1);
+    }
+
+    fn buildNearestRows(
+        self: *Database,
+        scan: PlanNode.Scan,
+        found: *const nearest_scan.Found,
+        first: *const nearest_scan.Search,
+        row_goal: u64,
+        ops: *OperatorChain,
+    ) EngineError!RowIterator {
+        const held = self.holdTable(scan.table) catch |err| return catalogError(err);
+        errdefer held.release();
+        var own = found.*;
+        own.index = held.table.indexNamed(found.index.index_name) orelse
+            return EngineError.StorageError;
+        const rows = try self.buildFoundRows(scan, &held.table, &.{}, ops);
+        errdefer rows.close();
+        ops.nearest = try .create(self, held, &own, first, row_goal, ops.gin_index_scan.?);
+        self.index_scan_count += 1;
+        return ops.nearest.?.iterator();
     }
 
     /// Whether no other index has to be asked.
@@ -5539,8 +5601,9 @@ pub const Database = struct {
             (if (scan.is_partitioned) null else @as(?u64, std.math.maxInt(u32)))
         else
             null;
+        const wanted: index_search.Wanted = if (row_goal == null) .all else .nearest;
         const ordered = if (goal) |count|
-            try self.buildOrderedRows(sort.input, sort.order_by, count, .all, ops)
+            try self.buildOrderedRows(sort.input, sort.order_by, count, wanted, ops)
         else
             null;
         const input = if (ordered) |own| own.rows else try self.buildIterator(sort.input, ops);
@@ -5548,6 +5611,7 @@ pub const Database = struct {
         sort_op.* = SortOp.init(self.io, self.allocator, input, sort.order_by);
         sort_op.row_goal = row_goal;
         if (ordered) |own| sort_op.sorted_by = own.sorted_by;
+        if (ordered) |own| sort_op.enough = own.enough;
         sort_op.catalog = &self.catalog;
         sort_op.kept_as = sort.kept_as;
         ops.sort = sort_op;
@@ -7138,6 +7202,7 @@ pub const Database = struct {
                 }
                 return;
             },
+            .graph => return graph_entries.insertRow(self, gpa, idx, values, row_key),
         }
         const key = try self.indexKey(values);
         defer gpa.free(key);
@@ -7353,6 +7418,7 @@ pub const Database = struct {
                 }
                 return;
             },
+            .graph => return graph_entries.deleteRow(self, idx, row_key),
         }
         const key = try self.indexKey(values);
         defer self.allocator.free(key);
@@ -9972,8 +10038,9 @@ pub const Database = struct {
         index.is_unique = stmt.unique;
         index.are_nulls_equal = stmt.are_nulls_equal;
         index.gin_opclass = gin_opclass;
-        if (!index_type.hasEntries()) {
-            try index_rule.checkIdle(self, stmt, &definition, index_type);
+        try index_rule.checkOfExtension(self, stmt, &definition, index_type);
+        if (!index_type.hasEntries() or index_type == .hnsw and table_info.isPartitioned()) {
+            try index_rule.tellIdle(self, stmt, index_type);
             try self.addIndexToTable(&table_info, index);
             return .{ .message = message };
         }
@@ -9990,7 +10057,11 @@ pub const Database = struct {
                 try partition_define.spreadIndex(self, &arena, stmt.table, stmt.name);
             return .{ .message = message };
         }
-        index.root_page_id = try self.createIndexRootPage(gin_opclass);
+        index.root_page_id = if (index.entries() == .graph)
+            graph_entries.create(self.pages, &index, stmt.graph) catch |err|
+                return rowWriteError(err)
+        else
+            try self.createIndexRootPage(gin_opclass);
         // The table gets the index only once the entries of all rows are in it. Until then,
         // nothing can use it, so CONCURRENTLY needs no other way of building it.
         try index_build.fill(self, &table_info, &index, .refuse_duplicates);
@@ -10029,8 +10100,7 @@ pub const Database = struct {
         index: catalog_mod.IndexInfo,
     ) EngineError!void {
         var altered = table_info.*;
-        const has_entries = index.index_type.hasEntries();
-        const list = if (has_entries) &altered.indexes else &altered.idle_indexes;
+        const list = if (index.isIdle()) &altered.idle_indexes else &altered.indexes;
         const indexes = try std.mem.concat(
             self.allocator,
             catalog_mod.IndexInfo,
@@ -10187,7 +10257,10 @@ pub const Database = struct {
         index: catalog_mod.IndexInfo,
     ) EngineError!catalog_mod.IndexInfo {
         var empty = index;
-        empty.root_page_id = try self.createIndexRootPage(index.gin_opclass);
+        empty.root_page_id = if (index.entries() == .graph)
+            graph_entries.createLike(self.pages, &index) catch |err| return rowWriteError(err)
+        else
+            try self.createIndexRootPage(index.gin_opclass);
         empty.state = .valid;
         return empty;
     }

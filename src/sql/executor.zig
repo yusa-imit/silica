@@ -3658,6 +3658,8 @@ pub const ScanOp = struct {
     hidden_table: ?u32 = null,
     opened: bool = false,
     reader: stored_row.Reader = .{},
+    /// Rows that the reader has already.
+    skipped: ?*const std.AutoHashMapUnmanaged(gin_index_mod.RowKey, void) = null,
     /// TABLESAMPLE: percent in [0, 100]. 100.0 = include all rows (no sampling).
     sample_pct: f64 = 100.0,
     /// TABLESAMPLE PRNG state (xorshift64). Initialized from REPEATABLE seed or a constant.
@@ -3730,6 +3732,7 @@ pub const ScanOp = struct {
             }
             const stored = stored_row.split(entry.value);
             if (!self.reader.sees(stored.header)) continue;
+            if (self.skipped) |skipped| if (skipped.contains(entry.key[0..8].*)) continue;
             return entry;
         }
     }
@@ -4714,6 +4717,8 @@ pub const SortOp = struct {
     row_goal: ?u64 = null,
     /// What the input has the order of already.
     sorted_by: ?SortedBy = null,
+    /// How many rows of the input are to be read, if it has the order only about.
+    enough: ?*Enough = null,
     /// The rows that are sorted, those of one group if the input has an order.
     entries: std.ArrayList(Entry) = .empty,
     index: usize = 0,
@@ -4729,6 +4734,13 @@ pub const SortOp = struct {
     result: ?Row = null,
     /// For each item of `order_by`, its place in the rows of the input if it is a column.
     key_places: []?usize = &.{},
+
+    /// The first rows of an input that has the order only about.
+    pub const Enough = struct {
+        left: u64,
+        /// The input has found too few rows, and now gives the others in any order.
+        is_off: bool = false,
+    };
 
     /// The input has the order of the first items of `order_by`.
     pub const SortedBy = struct {
@@ -4816,7 +4828,7 @@ pub const SortOp = struct {
             .{ .io = self.io, .gpa = gpa, .catalog = self.catalog };
         var glance: sort_key.Glance = try .init(gpa, self.order_by.len);
         defer glance.deinit(gpa);
-        while (try self.input.lend()) |next_row| {
+        while (try self.lendInput()) |next_row| {
             var row = next_row;
             defer row.deinit();
             defer glance.forget(gpa);
@@ -4836,6 +4848,13 @@ pub const SortOp = struct {
             if (self.entries.items.len / 2 > goal +| 50) try self.keepFirst(@intCast(goal));
         } else self.is_input_read = true;
         try self.sortEntries();
+    }
+
+    fn lendInput(self: *SortOp) ExecError!?Row {
+        const enough = self.enough orelse return self.input.lend();
+        if (enough.left == 0 and !enough.is_off) return null;
+        enough.left -|= 1;
+        return self.input.lend();
     }
 
     fn sortEntries(self: *SortOp) stable_sort.Error!void {

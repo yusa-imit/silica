@@ -39,6 +39,12 @@ pub const Way = union(enum) {
     /// The columns of an index are enough.
     index_only: []const u8,
     index: Lookup,
+    /// An index gives them about in the order of `expr`.
+    nearest: struct {
+        condition: *const index_lookup.Condition,
+        index: []const u8,
+        expr: *const Expr,
+    },
     /// The condition names their places.
     places: *const index_lookup.Condition,
     /// Indexes of lists say which rows can have what the condition wants.
@@ -71,6 +77,7 @@ pub fn scanTable(
         .all => if (scan.tablesample == null) .seq_scan else .sample_scan,
         .index_only => .index_only_scan,
         .index => |found| if (found.is_only) .index_only_scan else .index_scan,
+        .nearest => .index_scan,
         .places => .tid_scan,
         .lists, .bitmaps => .bitmap_heap_scan,
     };
@@ -95,6 +102,12 @@ pub fn scanTable(
         .index => |*found| {
             node.estimate = all.throughIndex(found.search.row_count);
             try addSearch(self, &node, found);
+        },
+        .nearest => |*found| {
+            node.index = try arena.dupe(u8, found.index);
+            const text = try self.textOf(found.expr, &node);
+            try node.properties.append(arena, .{ .label = "Order By", .value = .{ .text = text } });
+            try splitRest(arena, &node, found.condition, found.condition.parts);
         },
         .places => |condition| {
             node.estimate = all.throughIndex(1);

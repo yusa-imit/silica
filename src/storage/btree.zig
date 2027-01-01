@@ -306,6 +306,45 @@ pub const BTree = struct {
         return BTreeError.PageCorrupt;
     }
 
+    /// Writes a value over that of a key. If it is longer or shorter than the old one, or has pages
+    /// of its own, the old entry goes first. It is an error if there is none.
+    pub fn replace(self: *BTree, key: []const u8, value: []const u8) !void {
+        if (try self.writeOver(key, value)) return;
+        try self.delete(key);
+        try self.insert(key, value);
+    }
+
+    fn writeOver(self: *BTree, key: []const u8, value: []const u8) !bool {
+        const page_size = self.pages.page_size;
+        var page_id = self.root_page_id;
+        for (0..DEPTH_MAX) |_| {
+            const page = try self.pages.view(page_id);
+            const header = page.header() catch |err| {
+                self.pages.release(page);
+                return err;
+            };
+            if (header.page_type == .internal) {
+                defer self.pages.release(page);
+                page_id = findChildInInternal(page.data, page_size, header.cell_count, key);
+                continue;
+            }
+            const pos = leafSearchPosition(page.data, page_size, header.cell_count, key);
+            const old = if (pos.found) readLeafCell(page.data, page_size, pos.index).value else "";
+            const fits = old.len == value.len + 1 and old[0] == OVERFLOW_FLAG_INLINE;
+            if (header.page_type != .leaf or !fits) {
+                self.pages.release(page);
+                return if (header.page_type == .leaf) false else BTreeError.InvalidNodeType;
+            }
+            const place = @intFromPtr(old.ptr) - @intFromPtr(page.data.ptr);
+            self.countChange();
+            const edit = try self.pages.editView(page);
+            defer self.pages.releaseEdit(edit);
+            @memcpy(edit.data[place + 1 ..][0..value.len], value);
+            return true;
+        }
+        return BTreeError.PageCorrupt;
+    }
+
     // ── Guesses ──────────────────────────
 
     /// Where a key is among all of the tree, whether or not the tree has it.

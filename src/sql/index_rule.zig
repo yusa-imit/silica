@@ -16,6 +16,7 @@ const IndexType = catalog.IndexType;
 const TableInfo = catalog.TableInfo;
 const engine = @import("engine.zig");
 const hidden_column = @import("hidden_column.zig");
+const graph_entries = @import("graph_entries.zig");
 const notice = @import("notice.zig");
 const schema = @import("schema.zig");
 const Database = engine.Database;
@@ -367,14 +368,17 @@ fn checkClass(
     return err;
 }
 
-/// An index without entries has the rules of its kind all the same, and the user hears that it
-/// makes nothing faster.
-pub fn checkIdle(
+/// What the kinds of indexes want of their columns that have no entries, or those of a graph.
+pub fn checkOfExtension(
     db: *Database,
     stmt: *const ast.CreateIndexStmt,
     definition: *const Definition,
     method: IndexType,
 ) EngineError!void {
+    switch (method) {
+        .btree, .hash, .gist, .gin => return,
+        .brin, .hnsw, .ivfflat => {},
+    }
     try checkForParts(db, stmt, method, .none);
     if (method != .brin and stmt.columns.len > 1) {
         const text = "access method \"{t}\" does not support multicolumn indexes";
@@ -389,6 +393,18 @@ pub fn checkIdle(
         if (dimensions <= max) continue;
         const text = "column cannot have more than {d} dimensions for {t} index";
         return db.refuse("54000", "", text, .{ max, method });
+    }
+}
+
+/// The user hears that an index without entries makes nothing faster.
+pub fn tellIdle(
+    db: *Database,
+    stmt: *const ast.CreateIndexStmt,
+    method: IndexType,
+) EngineError!void {
+    if (method == .hnsw) {
+        const text = "index \"{s}\" is only a name: silica reads every row of a partitioned table";
+        return notice.tell(db, text, .{schema.ownName(stmt.name)});
     }
     const text = "index \"{s}\" is only a name: silica has no {t} indexes, and reads every row";
     try notice.tell(db, text, .{ schema.ownName(stmt.name), method });
@@ -498,6 +514,10 @@ pub fn statementOf(
         .included_columns = included,
         .are_nulls_equal = index.are_nulls_equal,
         .index_type = @tagName(index.index_type),
+        .graph = if (index.entries() == .graph and !index.isIdle())
+            graph_entries.optionsOf(db.pages, index) catch |err| return Database.rowWriteError(err)
+        else
+            .{},
         .condition = if (sql.len == 0)
             null
         else

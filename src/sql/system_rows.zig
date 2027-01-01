@@ -23,6 +23,7 @@ const Database = engine.Database;
 const EngineError = engine.EngineError;
 const extension_mod = @import("extension.zig");
 const function_list = @import("function_list.zig");
+const graph_entries = @import("graph_entries.zig");
 const index_rule = @import("index_rule.zig");
 const IndexInfo = catalog.IndexInfo;
 const Network = @import("network.zig").Network;
@@ -275,6 +276,18 @@ const Rows = struct {
         return if (texts.items.len > 0) texts.items else null;
     }
 
+    fn indexOptions(self: *Rows, info: *const catalog.IndexInfo) !?[]const []const u8 {
+        if (info.entries() != .graph or info.isIdle()) return null;
+        var texts: std.ArrayList([]const u8) = .empty;
+        const options = try graph_entries.optionsOf(self.snapshot.catalog.pages, info);
+        for (graph_entries.unusualOptions(options)) |option| {
+            const name, const value = option orelse continue;
+            const text = try std.fmt.allocPrint(self.arena, "{s}={d}", .{ name, value });
+            try texts.append(self.arena, text);
+        }
+        return if (texts.items.len > 0) texts.items else null;
+    }
+
     /// The number of the owner of an object.
     fn ownerOf(self: *Rows, kind: privilege.Kind, name: []const u8) !u32 {
         const place: privilege.Place = .{ .kind = kind, .name = name };
@@ -303,6 +316,7 @@ const Rows = struct {
                 .relreplident = "n",
                 .relnatts = index.info.columnCount() + index.info.included_columns.len,
                 .relispopulated = true,
+                .reloptions = try self.indexOptions(index.info),
             }),
             .view => |view| try self.add(.pg_class, .{
                 .oid = relation.number,

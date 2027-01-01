@@ -66,9 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `variable := value AS name` in PL/pgSQL, where the name means nothing. `pg_dump` files of real programs have it.
 - **`CREATE EXTENSION vector`**: the types `VECTOR` and `HALFVEC` of pgvector 0.8 for embeddings, with `<->`, `<=>`,
   `<#>`, `<+>`, their functions, `+`, `-`, `*`, `||`, `sum`, `avg` and the binary format, so that
-  `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` and `ivfflat` are
-  taken and say in a notice that they do not make it faster yet: silica reads all rows and gives the exact answer. See
-  [vector](docs/SQL_REFERENCE.md#vector).
+  `ORDER BY embedding <=> $1 LIMIT 10` finds what is most similar. `CREATE INDEX ... USING hnsw` makes an index that
+  finds the nearest of 50,000 vectors with 384 numbers in 1 ms, where reading them all takes 200 ms. With a condition
+  beside it, the answer has as many rows as LIMIT wants. See [vector](docs/SQL_REFERENCE.md#vector).
 - `CREATE INDEX ... USING brin`, which was an error and stopped the schemas that have one. It is only a name, and a
   notice says so.
 - **Writing through a view on top of a view.** `INSERT`, `UPDATE` and `DELETE` go down to the table, with the
@@ -513,6 +513,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   value, as for `STORED`.
 
 ### Fixed
+- `DROP EXTENSION ... CASCADE` and `DROP TYPE ... CASCADE` counted an index with an expression and a condition twice, and
+  then said that it does not exist.
 - `ORDER BY` of the path that CYCLE gives compared texts, so that the row 10 came before the row 2. The path has rows
   now, as in PostgreSQL.
 - **A power cut while a new database was made** could leave a file that no start opened any more, until somebody deleted

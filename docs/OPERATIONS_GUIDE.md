@@ -434,6 +434,9 @@ disk. A program that opens the database itself sets `OpenOptions.cache_size`, in
 SET maintenance_work_mem = '512MB';
 ```
 
+For an [HNSW index](SQL_REFERENCE.md#vector) this matters most, as it is made many times as fast while it fits into that
+memory: take about 300 bytes for each row, and one more for each number of its vector.
+
 **Statements** have no limit of their own: `work_mem` can be set, as programs do that, and has no effect. ORDER BY
 without an index, DISTINCT, GROUP BY with many groups, and the smaller side of a join are in memory while the
 statement runs. Of each row, this is what the query reads, so `SELECT id, title` needs less than `SELECT *`. The

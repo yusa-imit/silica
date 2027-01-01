@@ -1375,7 +1375,11 @@ pub const CreateIndexStmt = struct {
     condition: ?Check = null,
     /// Index type: "btree" or "hash" (null means default to btree)
     index_type: ?[]const u8 = null,
+    /// What WITH says of an HNSW index.
+    graph: GraphOptions = .{},
 };
+
+pub const GraphOptions = @import("../storage/nearest_graph.zig").Options;
 
 /// Transaction control statement.
 pub const TransactionStmt = union(enum) {
